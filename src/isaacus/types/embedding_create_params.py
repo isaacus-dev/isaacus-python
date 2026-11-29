@@ -11,7 +11,7 @@ __all__ = ["EmbeddingCreateParams"]
 
 
 class EmbeddingCreateParams(TypedDict, total=False):
-    model: Required[Literal["kanon-2-embedder"]]
+    model: Required[Literal["kanon-2-embedder", "kanon-2.5-embedder"]]
     """
     The ID of the [model](https://docs.isaacus.com/models#embedding) to use for
     embedding.

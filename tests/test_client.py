@@ -877,7 +877,7 @@ class TestIsaacus:
 
         with pytest.raises(APITimeoutError):
             client.embeddings.with_streaming_response.create(
-                model="kanon-2-embedder",
+                model="kanon-2.5-embedder",
                 texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             ).__enter__()
 
@@ -890,7 +890,7 @@ class TestIsaacus:
 
         with pytest.raises(APIStatusError):
             client.embeddings.with_streaming_response.create(
-                model="kanon-2-embedder",
+                model="kanon-2.5-embedder",
                 texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             ).__enter__()
         assert _get_open_connections(client) == 0
@@ -922,7 +922,7 @@ class TestIsaacus:
         respx_mock.post("/embeddings").mock(side_effect=retry_handler)
 
         response = client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         )
 
@@ -949,7 +949,7 @@ class TestIsaacus:
         respx_mock.post("/embeddings").mock(side_effect=retry_handler)
 
         response = client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             extra_headers={"x-stainless-retry-count": Omit()},
         )
@@ -976,7 +976,7 @@ class TestIsaacus:
         respx_mock.post("/embeddings").mock(side_effect=retry_handler)
 
         response = client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             extra_headers={"x-stainless-retry-count": "42"},
         )
@@ -1826,7 +1826,7 @@ class TestAsyncIsaacus:
 
         with pytest.raises(APITimeoutError):
             await async_client.embeddings.with_streaming_response.create(
-                model="kanon-2-embedder",
+                model="kanon-2.5-embedder",
                 texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             ).__aenter__()
 
@@ -1839,7 +1839,7 @@ class TestAsyncIsaacus:
 
         with pytest.raises(APIStatusError):
             await async_client.embeddings.with_streaming_response.create(
-                model="kanon-2-embedder",
+                model="kanon-2.5-embedder",
                 texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             ).__aenter__()
         assert _get_open_connections(async_client) == 0
@@ -1871,7 +1871,7 @@ class TestAsyncIsaacus:
         respx_mock.post("/embeddings").mock(side_effect=retry_handler)
 
         response = await client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         )
 
@@ -1898,7 +1898,7 @@ class TestAsyncIsaacus:
         respx_mock.post("/embeddings").mock(side_effect=retry_handler)
 
         response = await client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             extra_headers={"x-stainless-retry-count": Omit()},
         )
@@ -1925,7 +1925,7 @@ class TestAsyncIsaacus:
         respx_mock.post("/embeddings").mock(side_effect=retry_handler)
 
         response = await client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             extra_headers={"x-stainless-retry-count": "42"},
         )

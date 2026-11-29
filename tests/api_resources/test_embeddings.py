@@ -21,7 +21,7 @@ class TestEmbeddings:
     @parametrize
     def test_method_create(self, client: Isaacus) -> None:
         embedding = client.embeddings.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         )
         assert_matches_type(EmbeddingResponse, embedding, path=["response"])
@@ -30,7 +30,7 @@ class TestEmbeddings:
     @parametrize
     def test_method_create_with_all_params(self, client: Isaacus) -> None:
         embedding = client.embeddings.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             task="retrieval/query",
             overflow_strategy="drop_end",
@@ -42,7 +42,7 @@ class TestEmbeddings:
     @parametrize
     def test_raw_response_create(self, client: Isaacus) -> None:
         response = client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         )
 
@@ -55,7 +55,7 @@ class TestEmbeddings:
     @parametrize
     def test_streaming_response_create(self, client: Isaacus) -> None:
         with client.embeddings.with_streaming_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         ) as response:
             assert not response.is_closed
@@ -76,7 +76,7 @@ class TestAsyncEmbeddings:
     @parametrize
     async def test_method_create(self, async_client: AsyncIsaacus) -> None:
         embedding = await async_client.embeddings.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         )
         assert_matches_type(EmbeddingResponse, embedding, path=["response"])
@@ -85,7 +85,7 @@ class TestAsyncEmbeddings:
     @parametrize
     async def test_method_create_with_all_params(self, async_client: AsyncIsaacus) -> None:
         embedding = await async_client.embeddings.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
             task="retrieval/query",
             overflow_strategy="drop_end",
@@ -97,7 +97,7 @@ class TestAsyncEmbeddings:
     @parametrize
     async def test_raw_response_create(self, async_client: AsyncIsaacus) -> None:
         response = await async_client.embeddings.with_raw_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         )
 
@@ -110,7 +110,7 @@ class TestAsyncEmbeddings:
     @parametrize
     async def test_streaming_response_create(self, async_client: AsyncIsaacus) -> None:
         async with async_client.embeddings.with_streaming_response.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
         ) as response:
             assert not response.is_closed

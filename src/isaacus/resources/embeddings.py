@@ -49,7 +49,7 @@ class EmbeddingsResource(SyncAPIResource):
     def create(
         self,
         *,
-        model: Literal["kanon-2-embedder"],
+        model: Literal["kanon-2-embedder", "kanon-2.5-embedder"],
         texts: Union[SequenceNotStr[str], str],
         task: Optional[Literal["retrieval/query", "retrieval/document"]] | Omit = omit,
         overflow_strategy: Optional[Literal["drop_end"]] | Omit = omit,
@@ -144,7 +144,7 @@ class AsyncEmbeddingsResource(AsyncAPIResource):
     async def create(
         self,
         *,
-        model: Literal["kanon-2-embedder"],
+        model: Literal["kanon-2-embedder", "kanon-2.5-embedder"],
         texts: Union[SequenceNotStr[str], str],
         task: Optional[Literal["retrieval/query", "retrieval/document"]] | Omit = omit,
         overflow_strategy: Optional[Literal["drop_end"]] | Omit = omit,

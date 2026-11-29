@@ -42,7 +42,7 @@ client = Isaacus(
 )
 
 embedding_response = client.embeddings.create(
-    model="kanon-2-embedder",
+    model="kanon-2.5-embedder",
     texts=[
         "Are restraints of trade enforceable under English law?",
         "What is a non-compete clause?",
@@ -73,7 +73,7 @@ client = AsyncIsaacus(
 
 async def main() -> None:
     embedding_response = await client.embeddings.create(
-        model="kanon-2-embedder",
+        model="kanon-2.5-embedder",
         texts=[
             "Are restraints of trade enforceable under English law?",
             "What is a non-compete clause?",
@@ -114,7 +114,7 @@ async def main() -> None:
         http_client=DefaultAioHttpClient(),
     ) as client:
         embedding_response = await client.embeddings.create(
-            model="kanon-2-embedder",
+            model="kanon-2.5-embedder",
             texts=[
                 "Are restraints of trade enforceable under English law?",
                 "What is a non-compete clause?",
@@ -175,7 +175,7 @@ client = Isaacus()
 
 try:
     client.embeddings.create(
-        model="kanon-2-embedder",
+        model="kanon-2.5-embedder",
         texts=[
             "Are restraints of trade enforceable under English law?",
             "What is a non-compete clause?",
@@ -225,7 +225,7 @@ client = Isaacus(
 
 # Or, configure per-request:
 client.with_options(max_retries=5).embeddings.create(
-    model="kanon-2-embedder",
+    model="kanon-2.5-embedder",
     texts=[
         "Are restraints of trade enforceable under English law?",
         "What is a non-compete clause?",
@@ -255,7 +255,7 @@ client = Isaacus(
 
 # Override per-request:
 client.with_options(timeout=5.0).embeddings.create(
-    model="kanon-2-embedder",
+    model="kanon-2.5-embedder",
     texts=[
         "Are restraints of trade enforceable under English law?",
         "What is a non-compete clause?",
@@ -303,7 +303,7 @@ from isaacus import Isaacus
 
 client = Isaacus()
 response = client.embeddings.with_raw_response.create(
-    model="kanon-2-embedder",
+    model="kanon-2.5-embedder",
     texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
     task="retrieval/query",
 )
@@ -325,7 +325,7 @@ To stream the response body, use `.with_streaming_response` instead, which requi
 
 ```python
 with client.embeddings.with_streaming_response.create(
-    model="kanon-2-embedder",
+    model="kanon-2.5-embedder",
     texts=[
         "Are restraints of trade enforceable under English law?",
         "What is a non-compete clause?",
