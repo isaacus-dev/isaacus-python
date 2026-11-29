@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.23.0 (2026-11-29)
+
+Full Changelog: [v0.22.1...v0.23.0](https://github.com/isaacus-dev/isaacus-python/compare/v0.22.1...v0.23.0)
+
+### Features
+
+* **api:** add kanon-2.5-embedder ([fc2e130](https://github.com/isaacus-dev/isaacus-python/commit/fc2e1303f77de703173f3b3cd5d1478cd4b63908))
+
 ## 0.22.1 (2026-08-23)
 
 Full Changelog: [v0.22.0...v0.22.1](https://github.com/isaacus-dev/isaacus-python/compare/v0.22.0...v0.22.1)
