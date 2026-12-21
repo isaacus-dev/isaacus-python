@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.24.0](https://github.com/isaacus-dev/isaacus-python/compare/v0.23.0...v0.24.0) (2026-12-21)
+
+
+### Features
+
+* **api:** update from the OpenAPI spec ([#89](https://github.com/isaacus-dev/isaacus-python/issues/89)) ([164fe7d](https://github.com/isaacus-dev/isaacus-python/commit/164fe7d9d73a55b173c599399315d292a207e1d1))
+
+
+### Chores
+
+* generate with Pristine SDK ([5a66451](https://github.com/isaacus-dev/isaacus-python/commit/5a664519df3613b90e792d6eb1a87afb7e4e8627))
+
 ## 0.23.0 (2026-11-29)
 
 Full Changelog: [v0.22.1...v0.23.0](https://github.com/isaacus-dev/isaacus-python/compare/v0.22.1...v0.23.0)
