@@ -1,6 +1,6 @@
 import json
 from typing import Any
-from datetime import datetime
+from datetime import date
 from typing_extensions import override
 
 import pydantic
@@ -25,10 +25,26 @@ def openapi_dumps(obj: Any) -> bytes:
     ).encode()
 
 
+def is_json_media(content_type: str) -> bool:
+    """Return whether a content type is JSON: one whose subtype is `json` or `x-json`, or ends in `+json`. A type of one JSON value a line, such as `application/x-ndjson`, is not JSON."""
+    subtype = content_type.split(";")[0].strip().lower().rpartition("/")[2]
+    return subtype in ("json", "x-json") or subtype.endswith("+json")
+
+
+class JsonNull:
+    """A request body of JSON `null`, as a body of `None` sends no body at all."""
+
+
+json_null = JsonNull()
+
+
 class _CustomEncoder(json.JSONEncoder):
     @override
     def default(self, o: Any) -> Any:
-        if isinstance(o, datetime):
+        if isinstance(o, JsonNull):
+            return None
+        # A date and a date with a time, which subclasses it, are sent in ISO 8601.
+        if isinstance(o, date):
             return o.isoformat()
         if isinstance(o, pydantic.BaseModel):
             return model_dump(o, exclude_unset=True, mode="json", by_alias=True)

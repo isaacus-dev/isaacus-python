@@ -6,7 +6,7 @@ import traceback
 import contextlib
 from typing import Any, TypeVar, Iterator, Sequence, cast
 from datetime import date, datetime
-from typing_extensions import Literal, get_args, get_origin, assert_type
+from typing_extensions import Literal, get_args, get_origin
 
 from isaacus._types import Omit, NoneType
 from isaacus._utils import (
@@ -20,7 +20,7 @@ from isaacus._utils import (
     is_type_alias_type,
 )
 from isaacus._compat import PYDANTIC_V1, field_outer_type, get_model_fields
-from isaacus._models import BaseModel
+from isaacus._models import BaseModel, InferredModel, _InferredV1, _kept_kinds, _KeepOtherTypes
 
 BaseModelT = TypeVar("BaseModelT", bound=BaseModel)
 
@@ -56,6 +56,18 @@ def assert_matches_type(
     if is_type_alias_type(type_):
         type_ = type_.__value__
 
+    # A type kept by `Inferred` matches a value of any other type, which it keeps as it is.
+    if (
+        is_annotated_type(type_)
+        and _KeepOtherTypes in get_args(type_)[1:]
+        or inspect.isclass(type_)
+        and issubclass(type_, _InferredV1)
+    ):
+        type_ = extract_type_arg(type_, 0) if is_annotated_type(type_) else cast(Any, type_).inner
+
+        if not isinstance(value, _kept_kinds(type_)[0]):
+            return
+
     # unwrap `Annotated[T, ...]` -> `T`
     if is_annotated_type(type_):
         type_ = extract_type_arg(type_, 0)
@@ -70,13 +82,13 @@ def assert_matches_type(
     origin = get_origin(type_) or type_
 
     if is_list_type(type_):
-        return _assert_list_type(type_, value)
+        return _assert_list_type(type_, value, path=path)
 
     if is_sequence_type(type_):
         assert isinstance(value, Sequence)
         inner_type = get_args(type_)[0]
-        for entry in value:  # type: ignore
-            assert_type(inner_type, entry)  # type: ignore
+        for index, entry in enumerate(cast("Sequence[object]", value)):
+            assert_matches_type(inner_type, entry, path=[*path, str(index)])
         return
 
     if origin == str:
@@ -108,6 +120,16 @@ def assert_matches_type(
         for key, item in value.items():
             assert_matches_type(key_type, key, path=[*path, "<dict key>"])
             assert_matches_type(items_type, item, path=[*path, "<dict item>"])
+    elif origin == tuple:
+        assert isinstance(value, tuple)
+
+        entries = cast("tuple[object, ...]", value)
+        # `Tuple[()]` has no items, which Python before 3.11 gives as `((),)`.
+        item_types: tuple[Any, ...] = () if get_args(type_) == ((),) else get_args(type_)
+        assert len(entries) == len(item_types)
+
+        for index, (item_type, item) in enumerate(zip(item_types, entries)):
+            assert_matches_type(item_type, item, path=[*path, str(index)])
     elif is_union_type(type_):
         variants = get_args(type_)
 
@@ -133,6 +155,9 @@ def assert_matches_type(
                 continue
 
         raise AssertionError("Did not match any variants")
+    elif issubclass(origin, InferredModel) and not isinstance(value, BaseModel):
+        # A model that a schema gives only by its keywords keeps a value of any other type as it is.
+        return
     elif issubclass(origin, BaseModel):
         assert isinstance(value, type_)
         assert assert_matches_model(type_, cast(Any, value), path=path)
@@ -142,12 +167,12 @@ def assert_matches_type(
         assert None, f"Unhandled field type: {type_}"
 
 
-def _assert_list_type(type_: type[object], value: object) -> None:
+def _assert_list_type(type_: type[object], value: object, *, path: list[str]) -> None:
     assert is_list(value)
 
     inner_type = get_args(type_)[0]
-    for entry in value:
-        assert_type(inner_type, entry)  # type: ignore
+    for index, entry in enumerate(value):
+        assert_matches_type(inner_type, entry, path=[*path, str(index)])
 
 
 @contextlib.contextmanager

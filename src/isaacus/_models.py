@@ -10,6 +10,7 @@ from typing import (
     Type,
     Union,
     Generic,
+    Mapping,
     TypeVar,
     Callable,
     Iterable,
@@ -32,12 +33,14 @@ from typing_extensions import (
     TypeGuard,
     final,
     override,
+    get_type_hints,
     runtime_checkable,
 )
 
 import pydantic
 from pydantic.fields import FieldInfo
 
+from ._qs import FormBody
 from ._types import (
     Body,
     IncEx,
@@ -81,9 +84,10 @@ from ._compat import (
 from ._constants import RAW_RESPONSE_HEADER
 
 if TYPE_CHECKING:
-    from pydantic import GetCoreSchemaHandler, ValidatorFunctionWrapHandler
+    from pydantic import GetCoreSchemaHandler, ValidatorFunctionWrapHandler, SerializerFunctionWrapHandler
     from pydantic_core import CoreSchema, core_schema
     from pydantic_core.core_schema import ModelField, ModelSchema, LiteralSchema, ModelFieldsSchema
+    from pydantic.functional_validators import ModelWrapValidatorHandler
 else:
     try:
         from pydantic_core import CoreSchema, core_schema
@@ -115,9 +119,28 @@ class BaseModel(pydantic.BaseModel):
 
         class Config(pydantic.BaseConfig):  # pyright: ignore[reportDeprecated]
             extra: Any = pydantic.Extra.allow  # type: ignore
+            # A union takes a value of one of its types as it is before converting it to another, as Pydantic 2 does, so that `2.5` is not read as the `int` 2.
+            smart_union: bool = True
+
+        # Pydantic 1 does not read a union's discriminator, so each object it maps to a variant is built as that variant first, which the union then takes as it is.
+        @pydantic.root_validator(pre=True, allow_reuse=True)  # pyright: ignore[reportDeprecated, reportUntypedFunctionDecorator]
+        def _build_mapped_variants(cls, values: Any) -> Any:  # pyright: ignore[reportUnusedFunction]
+            fields = _discriminated_fields(cast("type[pydantic.BaseModel]", cls))
+
+            if not fields or not isinstance(values, dict):
+                return values
+
+            given = cast("dict[str, object]", values)
+
+            return {
+                key: _mapped_variants(fields[key], value) if key in fields else value for key, value in given.items()
+            }
     else:
+        # A field of the API may be named as `model_id` is, which Pydantic would otherwise warn of.
         model_config: ClassVar[ConfigDict] = ConfigDict(
-            extra="allow", defer_build=coerce_boolean(os.environ.get("DEFER_PYDANTIC_BUILD", "true"))
+            extra="allow",
+            defer_build=coerce_boolean(os.environ.get("DEFER_PYDANTIC_BUILD", "true")),
+            protected_namespaces=(),
         )
 
     def to_dict(
@@ -221,6 +244,8 @@ class BaseModel(pydantic.BaseModel):
             _fields_set = set()
 
         model_fields = get_model_fields(__cls)
+        # A key read into a field by its alias, such as `from` for `from_`, is no extra value.
+        used: set[str] = set()
         for name, field in model_fields.items():
             key = field.alias
             if key is None or (key not in values and populate_by_name):
@@ -229,6 +254,7 @@ class BaseModel(pydantic.BaseModel):
             if key in values:
                 fields_values[name] = _construct_field(value=values[key], field=field, key=key)
                 _fields_set.add(name)
+                used.add(key)
             else:
                 fields_values[name] = field_get_default(field)
 
@@ -236,7 +262,7 @@ class BaseModel(pydantic.BaseModel):
 
         _extra = {}
         for key, value in values.items():
-            if key not in model_fields:
+            if key not in model_fields and key not in used:
                 parsed = construct_type(value=value, type_=extra_field_type) if extra_field_type is not None else value
 
                 if PYDANTIC_V1:
@@ -290,6 +316,7 @@ class BaseModel(pydantic.BaseModel):
             warnings: bool | Literal["none", "warn", "error"] = True,
             fallback: Callable[[Any], Any] | None = None,
             serialize_as_any: bool = False,
+            polymorphic_serialization: bool | None = None,
         ) -> dict[str, Any]:
             """Usage docs: https://docs.pydantic.dev/2.4/concepts/serialization/#modelmodel_dump
 
@@ -315,6 +342,7 @@ class BaseModel(pydantic.BaseModel):
                 fallback: A function to call when an unknown value is encountered. If not provided,
                     a [`PydanticSerializationError`][pydantic_core.PydanticSerializationError] error is raised.
                 serialize_as_any: Whether to serialize fields with duck-typing serialization behavior.
+                polymorphic_serialization: Whether to use model and dataclass polymorphic serialization for this call.
 
             Returns:
                 A dictionary representation of the model.
@@ -333,6 +361,8 @@ class BaseModel(pydantic.BaseModel):
                 raise ValueError("fallback is only supported in Pydantic v2")
             if exclude_computed_fields != False:
                 raise ValueError("exclude_computed_fields is only supported in Pydantic v2")
+            if polymorphic_serialization is not None:
+                raise ValueError("polymorphic_serialization is only supported in Pydantic v2")
             dumped = super().dict(  # pyright: ignore[reportDeprecated]
                 include=include,
                 exclude=exclude,
@@ -362,6 +392,7 @@ class BaseModel(pydantic.BaseModel):
             warnings: bool | Literal["none", "warn", "error"] = True,
             fallback: Callable[[Any], Any] | None = None,
             serialize_as_any: bool = False,
+            polymorphic_serialization: bool | None = None,
         ) -> str:
             """Usage docs: https://docs.pydantic.dev/2.4/concepts/serialization/#modelmodel_dump_json
 
@@ -395,6 +426,8 @@ class BaseModel(pydantic.BaseModel):
                 raise ValueError("ensure_ascii is only supported in Pydantic v2")
             if exclude_computed_fields != False:
                 raise ValueError("exclude_computed_fields is only supported in Pydantic v2")
+            if polymorphic_serialization is not None:
+                raise ValueError("polymorphic_serialization is only supported in Pydantic v2")
             return super().json(  # type: ignore[reportDeprecated]
                 indent=indent,
                 include=include,
@@ -404,6 +437,98 @@ class BaseModel(pydantic.BaseModel):
                 exclude_defaults=exclude_defaults,
                 exclude_none=exclude_none,
             )
+
+
+def _keeping_other_types(schema: CoreSchema, *, read: type | tuple[type, ...], written: type) -> CoreSchema:
+    """Return a schema that validates a value of a type in `read` and serializes one of `written` by `schema`, and keeps a value of any other type as it is."""
+
+    def validate(value: object, handler: ValidatorFunctionWrapHandler) -> object:
+        return handler(value) if isinstance(value, read) else value
+
+    def serialize(value: object, handler: SerializerFunctionWrapHandler) -> object:
+        return handler(value) if isinstance(value, written) else value
+
+    return core_schema.no_info_wrap_validator_function(
+        validate, schema, serialization=core_schema.wrap_serializer_function_ser_schema(serialize, schema=schema)
+    )
+
+
+class InferredModel(BaseModel):
+    """A model of a schema that is an object only by its keywords, as one with `properties` and no `type` is. JSON Schema allows a value of any other type there, which is kept as it is."""
+
+    if PYDANTIC_V1:
+
+        @classmethod
+        @override
+        def validate(cls: type[_BaseModelT], value: Any) -> _BaseModelT:  # pyright: ignore[reportIncompatibleMethodOverride]
+            if isinstance(value, (dict, pydantic.BaseModel)):
+                return super().validate(value)  # type: ignore
+
+            return cast(_BaseModelT, value)
+
+    else:
+
+        @pydantic.model_validator(mode="wrap")
+        @classmethod
+        def _keep_other_types(cls, value: Any, handler: ModelWrapValidatorHandler[Any]) -> Any:
+            return handler(value) if isinstance(value, (dict, pydantic.BaseModel)) else value
+
+
+def _kept_kinds(inner: Any) -> tuple[tuple[type, ...], type]:
+    """Return the types of value that a type kept by `Inferred` validates, and those it serializes, by its own schema: a model from a mapping, a list, or a dictionary."""
+
+    if inspect.isclass(inner) and issubclass(inner, pydantic.BaseModel):
+        return (dict, pydantic.BaseModel), pydantic.BaseModel
+
+    kind = list if get_origin(inner) is list else dict
+
+    return (kind,), kind
+
+
+class _KeepOtherTypes:
+    """Marks a model, an array, or a map that a schema gives only by its keywords, which keeps a value of any other type as it is, as JSON Schema allows."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        read, written = _kept_kinds(source)
+
+        return _keeping_other_types(handler(source), read=read, written=written)
+
+
+class _InferredV1:
+    """An array or a map that a schema gives only by its keywords, as Pydantic 1 reads it: `inner` validates a value of its type, and a value of any other type is kept as it is."""
+
+    inner: ClassVar[Any] = None
+
+    def __class_getitem__(cls, inner: Any) -> Any:
+        return _inferred_v1(inner)
+
+    @classmethod
+    def __get_validators__(cls) -> Iterable[Callable[[Any], Any]]:
+        yield cls._validate
+
+    @classmethod
+    def _validate(cls, value: Any) -> Any:
+        read, _ = _kept_kinds(cls.inner)
+
+        return _validate_non_model_type(type_=cls.inner, value=value) if isinstance(value, read) else value
+
+
+@lru_cache(maxsize=None)
+def _inferred_v1(inner: Any) -> Any:
+    # A model keeps a value of another type by its own validation, which Pydantic 1 serializes as it is.
+    if inspect.isclass(inner) and issubclass(inner, pydantic.BaseModel):
+        return inner
+
+    return type(f"Inferred[{getattr(inner, '__name__', inner)}]", (_InferredV1,), {"inner": inner})
+
+
+if TYPE_CHECKING:
+    Inferred: TypeAlias = Annotated[_T, "keeps a value of any other type"]
+elif PYDANTIC_V1:
+    Inferred = _InferredV1
+else:
+    Inferred = Annotated[_T, _KeepOtherTypes]
 
 
 class _EagerIterable(list[_T], Generic[_T]):
@@ -576,6 +701,10 @@ def construct_type(*, value: object, type_: object, metadata: Optional[List[Any]
         original_type = type_  # type: ignore[unreachable]
         type_ = type_.__value__  # type: ignore[unreachable]
 
+    # An array or a map kept by `Inferred`, as Pydantic 1 reads it, is built as its type.
+    if inspect.isclass(type_) and issubclass(type_, _InferredV1):
+        type_ = cast("type[object]", type_.inner)
+
     # unwrap `Annotated[T, ...]` -> `T`
     if metadata is not None and len(metadata) > 0:
         meta: tuple[Any, ...] = tuple(metadata)
@@ -591,14 +720,7 @@ def construct_type(*, value: object, type_: object, metadata: Optional[List[Any]
     args = get_args(type_)
 
     if is_union(origin):
-        try:
-            return validate_type(type_=cast("type[object]", original_type or type_), value=value)
-        except Exception:
-            pass
-
-        # if the type is a discriminated union then we want to construct the right variant
-        # in the union, even if the data doesn't match exactly, otherwise we'd break code
-        # that relies on the constructed class types, e.g.
+        # A discriminator that names a variant decides it, even where the data does not match that variant exactly or would also match another, as when every variant's properties are optional. For example, with
         #
         # class FooType:
         #   kind: Literal['foo']
@@ -608,15 +730,25 @@ def construct_type(*, value: object, type_: object, metadata: Optional[List[Any]
         #   kind: Literal['bar']
         #   value: int
         #
-        # without this block, if the data we get is something like `{'kind': 'bar', 'value': 'foo'}` then
-        # we'd end up constructing `FooType` when it should be `BarType`.
+        # the data `{'kind': 'bar', 'value': 'foo'}` is a `BarType`, not a `FooType`.
         discriminator = _build_discriminated_union_meta(union=type_, meta_annotations=meta)
         if discriminator and is_mapping(value):
             variant_value = value.get(discriminator.field_alias_from or discriminator.field_name)
             if variant_value and isinstance(variant_value, str):
                 variant_type = discriminator.mapping.get(variant_value)
                 if variant_type:
+                    for candidate in discriminator.shared.get(variant_value, (variant_type,)):
+                        try:
+                            return validate_type(type_=cast("type[object]", candidate), value=value)
+                        except Exception:
+                            continue
+
                     return construct_type(type_=variant_type, value=value)
+
+        try:
+            return validate_type(type_=cast("type[object]", original_type or type_), value=value)
+        except Exception:
+            pass
 
         # if the data is not valid, use the first variant that doesn't fail while deserializing
         for variant in args:
@@ -655,6 +787,19 @@ def construct_type(*, value: object, type_: object, metadata: Optional[List[Any]
         inner_type = args[0]  # List[inner_type]
         return [construct_type(value=entry, type_=inner_type) for entry in value]
 
+    # `Tuple[A, B]` gives the type of each item in turn, and `Tuple[()]` none, which Python before 3.11 gives as `((),)`.
+    if origin == tuple:
+        if not is_list(value):
+            return value
+
+        if args == ((),):
+            args = ()
+
+        return tuple(
+            construct_type(value=entry, type_=args[index]) if index < len(args) else entry
+            for index, entry in enumerate(value)
+        )
+
     if origin == float:
         if isinstance(value, int):
             coerced = float(value)
@@ -684,7 +829,10 @@ class CachedDiscriminatorType(Protocol):
     __discriminator__: DiscriminatorDetails
 
 
-DISCRIMINATOR_CACHE: weakref.WeakKeyDictionary[type, DiscriminatorDetails] = weakref.WeakKeyDictionary()
+# A union may be discriminated by more than one property or mapping, so its details are kept for each.
+DISCRIMINATOR_CACHE: weakref.WeakKeyDictionary[
+    type, dict[tuple[str, tuple[tuple[str, str], ...]], DiscriminatorDetails]
+] = weakref.WeakKeyDictionary()
 
 
 class DiscriminatorDetails:
@@ -716,34 +864,42 @@ class DiscriminatorDetails:
     {'foo': FooVariant, 'bar': BarVariant}
     """
 
+    shared: dict[str, tuple[type, ...]]
+    """The variants of each discriminator value that more than one variant allows, in the order of the union. The data is read as the first of them it matches, and else as the one `mapping` gives, which is the last."""
+
     def __init__(
         self,
         *,
         mapping: dict[str, type],
+        shared: dict[str, tuple[type, ...]],
         discriminator_field: str,
         discriminator_alias: str | None,
     ) -> None:
         self.mapping = mapping
+        self.shared = shared
         self.field_name = discriminator_field
         self.field_alias_from = discriminator_alias
 
 
 def _build_discriminated_union_meta(*, union: type, meta_annotations: tuple[Any, ...]) -> DiscriminatorDetails | None:
-    cached = DISCRIMINATOR_CACHE.get(union)
-    if cached is not None:
-        return cached
-
     discriminator_field_name: str | None = None
+    named: Mapping[str, str] = {}
 
     for annotation in meta_annotations:
         if isinstance(annotation, PropertyInfo) and annotation.discriminator is not None:
             discriminator_field_name = annotation.discriminator
+            named = annotation.mapping or {}
             break
 
     if not discriminator_field_name:
         return None
 
-    mapping: dict[str, type] = {}
+    key = (discriminator_field_name, tuple(sorted(named.items())))
+    cached = DISCRIMINATOR_CACHE.get(union, {}).get(key)
+    if cached is not None:
+        return cached
+
+    allowed: dict[str, list[type]] = {}
     discriminator_alias: str | None = None
 
     for variant in get_args(union):
@@ -760,7 +916,7 @@ def _build_discriminated_union_meta(*, union: type, meta_annotations: tuple[Any,
                 if (annotation := getattr(field_info, "annotation", None)) and is_literal_type(annotation):
                     for entry in get_args(annotation):
                         if isinstance(entry, str):
-                            mapping[entry] = variant
+                            allowed.setdefault(entry, []).append(variant)
             else:
                 field = _extract_field_schema_pv2(variant, discriminator_field_name)
                 if not field:
@@ -774,17 +930,33 @@ def _build_discriminated_union_meta(*, union: type, meta_annotations: tuple[Any,
                 if field_schema["type"] == "literal":
                     for entry in cast("LiteralSchema", field_schema)["expected"]:
                         if isinstance(entry, str):
-                            mapping[entry] = variant
+                            allowed.setdefault(entry, []).append(variant)
+
+    # The values the OpenAPI document maps to each variant, named by its class, win over those its discriminator property allows.
+    classes = {getattr(variant, "__name__", None): variant for variant in map(strip_annotated_type, get_args(union))}
+    explicit = {value: classes[name] for value, name in named.items() if name in classes}
+    mapping = {entry: variants[-1] for entry, variants in allowed.items()} | explicit
+    shared = {
+        entry: tuple(variants) for entry, variants in allowed.items() if len(variants) > 1 and entry not in explicit
+    }
 
     if not mapping:
         return None
 
     details = DiscriminatorDetails(
         mapping=mapping,
+        shared=shared,
         discriminator_field=discriminator_field_name,
         discriminator_alias=discriminator_alias,
     )
-    DISCRIMINATOR_CACHE.setdefault(union, details)
+    DISCRIMINATOR_CACHE.setdefault(union, {})[key] = details
+
+    # The older runtime kept the details on the union itself, which code written against it may read. A union of Python 3.14 takes no attributes, so there the cache alone has them.
+    try:
+        cast(CachedDiscriminatorType, union).__discriminator__ = details
+    except (AttributeError, TypeError):
+        pass
+
     return details
 
 
@@ -811,10 +983,101 @@ def _extract_field_schema_pv2(model: type[BaseModel], field_name: str) -> ModelF
 
 def validate_type(*, type_: type[_T], value: object) -> _T:
     """Strict validation that the given value matches the expected type"""
+    # A model that a schema gives only by its keywords keeps a value of any other type, which Pydantic 1 refuses to parse as a model.
+    if (
+        inspect.isclass(type_)
+        and issubclass(type_, InferredModel)
+        and not is_mapping(value)
+        and not is_basemodel_type(type(value))
+    ):
+        return cast(_T, value)
+
     if inspect.isclass(type_) and issubclass(type_, pydantic.BaseModel):
         return cast(_T, parse_obj(type_, value))
 
+    # A model builds the variants its fields' discriminators map, and any other type builds its own here, as Pydantic 1 reads neither.
+    if PYDANTIC_V1:
+        value = _mapped_variants(type_, value)
+
     return cast(_T, _validate_non_model_type(type_=type_, value=value))
+
+
+_DISCRIMINATED_FIELDS: dict[type, dict[str, Any]] = {}
+"""The type of each field of a model, by its alias, that has a union with a discriminator in it, as `_discriminated_fields` finds them."""
+
+
+def _discriminated_fields(cls: type[pydantic.BaseModel]) -> dict[str, Any]:
+    """Return the type of each field of a model, by its alias, that has a union with a discriminator in it."""
+
+    if cls in _DISCRIMINATED_FIELDS:
+        return _DISCRIMINATED_FIELDS[cls]
+
+    # A field whose type names a class not yet defined is read again at the next validation, as its module defines the class by then.
+    try:
+        hints = get_type_hints(cls, include_extras=True)
+
+    except NameError:
+        return {}
+
+    fields = cast("dict[str, Any]", cls.__fields__)  # pyright: ignore[reportDeprecated]
+    found = {
+        field.alias: hints[name] for name, field in fields.items() if name in hints and _has_discriminator(hints[name])
+    }
+    _DISCRIMINATED_FIELDS[cls] = found
+
+    return found
+
+
+def _has_discriminator(type_: Any) -> bool:
+    """Return whether a type has a union with a discriminator in it."""
+
+    if is_annotated_type(type_) and any(
+        isinstance(meta, PropertyInfo) and meta.discriminator for meta in get_args(type_)[1:]
+    ):
+        return True
+
+    return any(_has_discriminator(arg) for arg in get_args(type_))
+
+
+def _mapped_variants(type_: Any, value: object) -> object:
+    """Return a value with each object that a union with a discriminator in `type_` maps to a variant built as that variant, and the value as it is where that variant refuses it."""
+
+    if is_annotated_type(type_):
+        inner = extract_type_arg(type_, 0)
+        details = (
+            _build_discriminated_union_meta(union=inner, meta_annotations=get_args(type_)[1:])
+            if is_union(get_origin(inner))
+            else None
+        )
+        tag = value.get(details.field_alias_from or details.field_name) if details and is_mapping(value) else None
+        variant = details.mapping.get(tag) if details and isinstance(tag, str) else None
+
+        for candidate in details.shared.get(cast(str, tag), (variant,)) if details and variant else ():
+            try:
+                return validate_type(type_=cast("type[object]", candidate), value=value)
+
+            except pydantic.ValidationError:
+                continue
+
+        type_ = inner
+
+    origin = get_origin(type_)
+
+    if is_union(origin):
+        for arg in get_args(type_):
+            value = _mapped_variants(arg, value) if _has_discriminator(arg) else value
+
+        return value
+
+    if origin is list and isinstance(value, list):
+        return [_mapped_variants(get_args(type_)[0], item) for item in cast("list[object]", value)]
+
+    if origin is dict and isinstance(value, dict):
+        return {
+            key: _mapped_variants(get_args(type_)[1], item) for key, item in cast("dict[str, object]", value).items()
+        }
+
+    return value
 
 
 def set_pydantic_config(typ: Any, config: pydantic.ConfigDict) -> None:
@@ -940,7 +1203,8 @@ class FinalRequestOptions(pydantic.BaseModel):
         kwargs: dict[str, Any] = {
             # we unconditionally call `strip_not_given` on any value
             # as it will just ignore any non-mapping types
-            key: strip_not_given(value)
+            # A form body is kept as it is, with how its properties are written, as its transform has left out the values not given.
+            key: value if isinstance(value, FormBody) else strip_not_given(value)
             for key, value in values.items()
         }
         if PYDANTIC_V1:

@@ -17,7 +17,9 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Dict,
+    List,
     Type,
+    Tuple,
     Union,
     Generic,
     Mapping,
@@ -30,6 +32,7 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import unquote_plus
 from typing_extensions import Literal, override, get_origin
 
 import anyio
@@ -40,8 +43,8 @@ from httpx import URL
 from pydantic import PrivateAttr
 
 from . import _exceptions
-from ._qs import Querystring
-from ._files import to_httpx_files, async_to_httpx_files
+from ._qs import Encoding, FormBody, Querystring, form_text, form_data_parts
+from ._files import typed_file, to_httpx_files, _transform_file, async_to_httpx_files
 from ._types import (
     Body,
     Omit,
@@ -81,12 +84,14 @@ from ._constants import (
 )
 from ._streaming import Stream, SSEDecoder, AsyncStream, SSEBytesDecoder
 from ._exceptions import (
+    IsaacusError,
     APIStatusError,
     APITimeoutError,
     APIConnectionError,
     APIResponseValidationError,
 )
-from ._utils._json import openapi_dumps
+from ._utils._json import is_json_media, openapi_dumps
+from ._utils._utils import _holds_files, extract_files
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -166,6 +171,19 @@ class PageInfo:
         return f"{self.__class__.__name__}(params={self.params})"
 
 
+def _with_page_param(params: Mapping[str, object], parts: List[str], value: object) -> Dict[str, object]:
+    """Return query parameters with a page's parameter set. A name with dots, such as `query_options.cursor`, sets a property of the object sent under the name before the first dot, as the SDK sends such parameters, unless the parameters have the whole name already or a value under that name that is not an object."""
+    name = ".".join(parts)
+    nested = params.get(parts[0])
+
+    if len(parts) == 1 or name in params or (nested is not None and not is_mapping(nested)):
+        return {**params, name: value}
+
+    inner: Mapping[str, object] = nested if is_mapping(nested) else {}
+
+    return {**params, parts[0]: _with_page_param(inner, parts[1:], value)}
+
+
 class BasePage(GenericModel, Generic[_T]):
     """
     Defines the core interface for pagination.
@@ -192,23 +210,24 @@ class BasePage(GenericModel, Generic[_T]):
     def _get_page_items(self) -> Iterable[_T]:  # type: ignore[empty-body]
         ...
 
-    def _params_from_url(self, url: URL) -> httpx.QueryParams:
-        # TODO: do we have to preprocess params here?
-        return httpx.QueryParams(cast(Any, self._options.params)).merge(url.params)
-
     def _info_to_options(self, info: PageInfo) -> FinalRequestOptions:
         options = model_copy(self._options)
         options._strip_raw_response_header()
 
         if not isinstance(info.params, NotGiven):
-            options.params = {**options.params, **info.params}
+            params = {**options.params}
+
+            for key, value in info.params.items():
+                params = _with_page_param(params, key.split("."), value)
+
+            options.params = params
             return options
 
+        # The next page's URL sends its own query as it is, and the request's other parameters are sent with it as they were, in their own formats.
         if not isinstance(info.url, NotGiven):
-            params = self._params_from_url(info.url)
-            url = info.url.copy_with(params=params)
-            options.params = dict(url.params)
-            options.url = str(url)
+            named = set(info.url.params.keys())
+            options.params = {key: value for key, value in options.params.items() if key not in named}
+            options.url = str(info.url)
             return options
 
         if not isinstance(info.json, NotGiven):
@@ -383,6 +402,7 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
     ) -> None:
         self._version = version
         self._base_url = self._enforce_trailing_slash(URL(base_url))
+        self._prepared_urls: Dict[str, Tuple[URL, URL]] = {}
         self.max_retries = max_retries
         self.timeout = timeout
         self._custom_headers = custom_headers or {}
@@ -434,7 +454,9 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
 
     def _build_headers(self, options: FinalRequestOptions, *, retries_taken: int = 0) -> httpx.Headers:
         custom_headers = options.headers or {}
-        headers_dict = _merge_mappings(self.default_headers, custom_headers)
+        # The default headers are already merged, so without headers of the request's own they are used as they are.
+        merged = merge_headers(self.default_headers, custom_headers) if custom_headers else self.default_headers
+        headers_dict = {name: value for name, value in merged.items() if not isinstance(value, Omit)}
         self._validate_headers(headers_dict, custom_headers)
 
         # headers are case-insensitive while dictionaries are not.
@@ -447,14 +469,14 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         # Don't set these headers if they were already set or removed by the caller. We check
         # `custom_headers`, which can contain `Omit()`, instead of `headers` to account for the removal case.
         lower_custom_headers = [header.lower() for header in custom_headers]
-        if "x-stainless-retry-count" not in lower_custom_headers:
-            headers["x-stainless-retry-count"] = str(retries_taken)
-        if "x-stainless-read-timeout" not in lower_custom_headers:
+        if "x-isaacus-retry-count" not in lower_custom_headers:
+            headers["x-isaacus-retry-count"] = str(retries_taken)
+        if "x-isaacus-read-timeout" not in lower_custom_headers:
             timeout = self.timeout if isinstance(options.timeout, NotGiven) else options.timeout
             if isinstance(timeout, Timeout):
                 timeout = timeout.read
             if timeout is not None:
-                headers["x-stainless-read-timeout"] = str(timeout)
+                headers["x-isaacus-read-timeout"] = str(timeout)
 
         return headers
 
@@ -463,11 +485,23 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         Merge a URL argument together with any 'base_url' on the client,
         to create the URL used for the outgoing request.
         """
+        # A URL cannot change, so the one made for a path is kept while the base URL it was made from is the client's. The kept URLs are dropped once there are many, as a path may name an item.
+        base_url = self.base_url
+        kept = self._prepared_urls.get(url)
+
+        if kept is not None and kept[0] is base_url:
+            return kept[1]
+
         # Copied from httpx's `_merge_url` method.
         merge_url = URL(url)
+
         if merge_url.is_relative_url:
-            merge_raw_path = self.base_url.raw_path + merge_url.raw_path.lstrip(b"/")
-            return self.base_url.copy_with(raw_path=merge_raw_path)
+            merge_url = base_url.copy_with(raw_path=base_url.raw_path + merge_url.raw_path.lstrip(b"/"))
+
+        if len(self._prepared_urls) >= 1024:
+            self._prepared_urls.clear()
+
+        self._prepared_urls[url] = (base_url, merge_url)
 
         return merge_url
 
@@ -497,6 +531,9 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         kwargs: dict[str, Any] = {}
 
         json_data = options.json_data
+        # How each property of a form or multipart body is written, which merging in the extra JSON drops.
+        encodings: Mapping[str, Encoding] = json_data.encodings if isinstance(json_data, FormBody) else {}
+        part_types: Mapping[str, str] = json_data.part_types if isinstance(json_data, FormBody) else {}
         if options.extra_json is not None:
             if json_data is None:
                 json_data = cast(Body, options.extra_json)
@@ -508,6 +545,8 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         headers = self._build_headers(options, retries_taken=retries_taken)
         params = _merge_mappings(self.default_query, options.params)
         content_type = headers.get("Content-Type")
+        # The media type alone, lowercase, without parameters such as `charset`.
+        media = content_type.split(";")[0].strip().lower() if content_type is not None else None
         files = options.files
 
         # If the given Content-Type header is multipart/form-data then it
@@ -515,11 +554,17 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         # additional information for us as it has to be in this form
         # for the server to be able to correctly parse the request:
         # multipart/form-data; boundary=---abc--
-        if content_type is not None and content_type.startswith("multipart/form-data"):
-            if "boundary" not in content_type:
+        # A body the caller wrote as bytes is sent as it is, with the content type it has. Another multipart media type, such as `multipart/mixed`, is written the same way and keeps its own media type.
+        retyped: str | None = None
+        if media is not None and media.startswith("multipart/") and options.content is None:
+            if "boundary" not in cast(str, content_type).lower():
                 # only remove the header if the boundary hasn't been explicitly set
                 # as the caller doesn't want httpx to come up with their own boundary
                 headers.pop("Content-Type")
+            # httpx uses a boundary given in the content type only where the type is `multipart/form-data`, so another multipart type is given as that while the request is built, and is put back after.
+            elif media != "multipart/form-data":
+                headers["Content-Type"] = "multipart/form-data;" + cast(str, content_type).partition(";")[2]
+            retyped = media
 
             # As we are now sending multipart/form-data instead of application/json
             # we need to tell httpx to use it, https://www.python-httpx.org/advanced/clients/#multipart-file-encoding
@@ -528,7 +573,41 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
                     raise TypeError(
                         f"Expected query input to be a dictionary for multipart requests but got {type(json_data)} instead."
                     )
-                kwargs["data"] = self._serialize_multipartform(json_data)
+                # The config's multipart settings write each property the body's `encoding` does not name.
+                kwargs["data"] = self._serialize_multipartform(
+                    {key: value for key, value in json_data.items() if key not in encodings}
+                )
+                json_data = {key: value for key, value in json_data.items() if key in encodings}
+
+            # Each part other than a file is sent as a file with no name, so that it may have a content type of its own, and a file its `encoding` gives a content type has that type unless the caller gave one.
+            file_list = list(files.items()) if isinstance(files, Mapping) else list(files or [])
+
+            # A file the method does not name, as one given in `extra_body`, is sent as a file too. The body is copied first, as each retry builds the request again.
+            if is_mapping(json_data) and any(_holds_files(value) for value in json_data.values()):
+                json_data = dict(json_data)
+                loose = extract_files(
+                    json_data,
+                    paths=[[key] for key, value in json_data.items() if _holds_files(value)],
+                    array_format="brackets",
+                )
+                file_list += [(key, _transform_file(file)) for key, file in loose]
+
+            # A property whose files are parts of their own, and which holds nothing else, is sent as those parts alone.
+            emptied = {key.split("[")[0] for key, _ in file_list if "[" in key}
+            fields: Dict[str, object] = {
+                key: value
+                for key, value in cast(Mapping[str, object], json_data or {}).items()
+                if not (
+                    key in emptied
+                    and all(
+                        item == {} for item in (cast("list[object]", value) if isinstance(value, list) else [value])
+                    )
+                )
+            }
+            files = [
+                *form_data_parts(fields, encodings, part_types),
+                *((key, typed_file(file, part_types.get(key.split("[")[0]))) for key, file in file_list),
+            ]
 
             # httpx determines whether or not to send a "multipart/form-data"
             # request based on the truthiness of the "files" argument.
@@ -536,14 +615,21 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
             # evaluates to true.
             #
             # https://github.com/encode/httpx/discussions/2399#discussioncomment-3814186
-            if not files:
+            # A body of `None` is no body, as a method sends where the operation does not require one and the call gives nothing.
+            if not files and json_data is not None:
                 files = cast(HttpxRequestFiles, ForceMultipartDict())
 
         prepared_url = self._prepare_url(options.url)
-        # preserve hard-coded query params from the url
-        if params and prepared_url.query:
-            params = {**dict(prepared_url.params.items()), **params}
-            prepared_url = prepared_url.copy_with(raw_path=prepared_url.raw_path.split(b"?", 1)[0])
+        # The query is set on the URL as it is encoded, since httpx would encode it again. A parameter already in the URL is kept unless the request sends one of that name.
+        if params:
+            query = self.qs.stringify(cast(Mapping[str, Any], params))
+            sent = {unquote_plus(pair.split("=", 1)[0]) for pair in query.split("&") if pair}
+            kept = [
+                pair
+                for pair in prepared_url.query.decode("ascii").split("&")
+                if pair and unquote_plus(pair.split("=", 1)[0]) not in sent
+            ]
+            prepared_url = prepared_url.copy_with(query="&".join([*kept, query] if query else kept).encode("ascii"))
         if "_" in prepared_url.host:
             # work around https://github.com/encode/httpx/discussions/2880
             kwargs["extensions"] = {"sni_hostname": prepared_url.host.replace("_", "-")}
@@ -559,28 +645,39 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
                 kwargs["content"] = options.content
             elif isinstance(json_data, bytes):
                 kwargs["content"] = json_data
+            elif media == "application/x-www-form-urlencoded" and is_mapping(json_data):
+                kwargs["content"] = form_text(json_data, encodings).encode()
+            elif isinstance(json_data, str) and media is not None and not is_json_media(media):
+                # A body of text, such as `text/plain`, is sent as it is rather than as a JSON string.
+                kwargs["content"] = json_data.encode()
             elif not files:
                 # Don't set content when JSON is sent as multipart/form-data,
                 # since httpx's content param overrides other body arguments
                 kwargs["content"] = openapi_dumps(json_data) if is_given(json_data) and json_data is not None else None
             kwargs["files"] = files
+            # A request without a body has no content type, which would declare content that is not there.
+            if kwargs.get("content") is None and not files:
+                headers.pop("Content-Type", None)
         else:
             headers.pop("Content-Type", None)
             kwargs.pop("data", None)
 
         # TODO: report this error to httpx
-        return self._client.build_request(  # pyright: ignore[reportUnknownMemberType]
+        request = self._client.build_request(  # pyright: ignore[reportUnknownMemberType]
             headers=headers,
             timeout=self.timeout if isinstance(options.timeout, NotGiven) else options.timeout,
             method=options.method,
             url=prepared_url,
-            # the `Query` type that we use is incompatible with qs'
-            # `Params` type as it needs to be typed as `Mapping[str, object]`
-            # so that passing a `TypedDict` doesn't cause an error.
-            # https://github.com/microsoft/pyright/issues/3526#event-6715453066
-            params=self.qs.stringify(cast(Mapping[str, Any], params)) if params else None,
             **kwargs,
         )
+
+        # httpx names the boundary it writes in a `multipart/form-data` content type, whose media type another multipart body replaces.
+        if retyped is not None and retyped != "multipart/form-data":
+            written = request.headers.get("Content-Type", "")
+            if written.startswith("multipart/form-data"):
+                request.headers["Content-Type"] = retyped + written.removeprefix("multipart/form-data")
+
+        return request
 
     def _serialize_multipartform(self, data: Mapping[object, object]) -> dict[str, object]:
         items = self.qs.stringify_items(
@@ -588,6 +685,8 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
             # well typed without heavy validation.
             data,  # type: ignore
             array_format="brackets",
+            # A multipart object's properties are named `object[property]`, whatever the query's nested format.
+            nested_format="brackets",
         )
         serialized: dict[str, object] = {}
         for key, value in items:
@@ -668,16 +767,23 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
     def auth_headers(self) -> dict[str, str]:
         return {}
 
+    def _added_default_headers(self) -> dict[str, str]:
+        """Return the headers a client sends by default beside those every client sends. Its credentials and the headers passed to it replace them."""
+        return {}
+
     @property
     def default_headers(self) -> dict[str, str | Omit]:
-        return {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": self.user_agent,
-            **self.platform_headers(),
-            **self.auth_headers,
-            **self._custom_headers,
-        }
+        return merge_headers(
+            {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": self.user_agent,
+                **self.platform_headers(),
+                **self._added_default_headers(),
+            },
+            self.auth_headers,
+            self._custom_headers,
+        )
 
     @property
     def default_query(self) -> dict[str, object]:
@@ -767,7 +873,7 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         # Apply exponential backoff, but not more than the max.
         sleep_seconds = min(INITIAL_RETRY_DELAY * pow(2.0, nb_retries), MAX_RETRY_DELAY)
 
-        # Apply some jitter, plus-or-minus half a second.
+        # Apply some jitter, shortening the delay by up to a quarter.
         jitter = 1 - 0.25 * random()
         timeout = sleep_seconds * jitter
         return timeout if timeout >= 0 else 0
@@ -808,7 +914,7 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         return False
 
     def _idempotency_key(self) -> str:
-        return f"stainless-python-retry-{uuid.uuid4()}"
+        return f"isaacus-python-retry-{uuid.uuid4()}"
 
 
 class _DefaultHttpxClient(httpx.Client):
@@ -977,7 +1083,8 @@ class SyncAPIClient(BaseClient[httpx.Client, Stream[Any]]):
         # options are mutated later & we then retry, the retries are
         # given the original options
         input_options = model_copy(options)
-        if input_options.idempotency_key is None and input_options.method.lower() != "get":
+        # A safe method, which changes nothing, needs no key to be retried.
+        if input_options.idempotency_key is None and input_options.method.lower() not in ("get", "head", "options"):
             # ensure the idempotency key is reused between requests
             input_options.idempotency_key = self._idempotency_key()
 
@@ -1023,6 +1130,9 @@ class SyncAPIClient(BaseClient[httpx.Client, Stream[Any]]):
 
                 log.debug("Raising timeout error")
                 raise APITimeoutError(request=request) from err
+            except IsaacusError:
+                # An error of the SDK's own, such as one its authentication raises, reaches the caller as it is.
+                raise
             except Exception as err:
                 log.debug("Encountered Exception", exc_info=True)
 
@@ -1120,6 +1230,23 @@ class SyncAPIClient(BaseClient[httpx.Client, Stream[Any]]):
                 raise TypeError(f"API Response types must subclass {APIResponse}; Received {origin}")
 
             response_cls = cast("type[BaseAPIResponse[Any]]", cast_to)
+
+            # A binary response is returned unparsed, so it is checked here as `parse` checks any other: a 204 or 205 is no value, and any other has the body that its method declares. A raw or streamed response is returned as it is.
+            if (
+                extract_response_type(response_cls) is bytes
+                and not stream
+                and not response.request.headers.get(RAW_RESPONSE_HEADER)
+            ):
+                if response.status_code in (204, 205):
+                    return cast(ResponseT, None)
+
+                if not response.content:
+                    raise APIResponseValidationError(
+                        response=response,
+                        body=None,
+                        message="Expected a response body, as the API declares one, but received none.",
+                    )
+
             return cast(
                 ResponseT,
                 response_cls(
@@ -1561,7 +1688,8 @@ class AsyncAPIClient(BaseClient[httpx.AsyncClient, AsyncStream[Any]]):
         # options are mutated later & we then retry, the retries are
         # given the original options
         input_options = model_copy(options)
-        if input_options.idempotency_key is None and input_options.method.lower() != "get":
+        # A safe method, which changes nothing, needs no key to be retried.
+        if input_options.idempotency_key is None and input_options.method.lower() not in ("get", "head", "options"):
             # ensure the idempotency key is reused between requests
             input_options.idempotency_key = self._idempotency_key()
 
@@ -1607,6 +1735,9 @@ class AsyncAPIClient(BaseClient[httpx.AsyncClient, AsyncStream[Any]]):
 
                 log.debug("Raising timeout error")
                 raise APITimeoutError(request=request) from err
+            except IsaacusError:
+                # An error of the SDK's own, such as one its authentication raises, reaches the caller as it is.
+                raise
             except Exception as err:
                 log.debug("Encountered Exception", exc_info=True)
 
@@ -1704,6 +1835,23 @@ class AsyncAPIClient(BaseClient[httpx.AsyncClient, AsyncStream[Any]]):
                 raise TypeError(f"API Response types must subclass {AsyncAPIResponse}; Received {origin}")
 
             response_cls = cast("type[BaseAPIResponse[Any]]", cast_to)
+
+            # A binary response is returned unparsed, so it is checked here as `parse` checks any other: a 204 or 205 is no value, and any other has the body that its method declares. A raw or streamed response is returned as it is.
+            if (
+                extract_response_type(response_cls) is bytes
+                and not stream
+                and not response.request.headers.get(RAW_RESPONSE_HEADER)
+            ):
+                if response.status_code in (204, 205):
+                    return cast(ResponseT, None)
+
+                if not response.content:
+                    raise APIResponseValidationError(
+                        response=response,
+                        body=None,
+                        message="Expected a response body, as the API declares one, but received none.",
+                    )
+
             return cast(
                 "ResponseT",
                 response_cls(
@@ -2058,12 +2206,12 @@ def get_platform() -> Platform:
 @lru_cache(maxsize=None)
 def platform_headers(version: str, *, platform: Platform | None) -> Dict[str, str]:
     return {
-        "X-Stainless-Lang": "python",
-        "X-Stainless-Package-Version": version,
-        "X-Stainless-OS": str(platform or get_platform()),
-        "X-Stainless-Arch": str(get_architecture()),
-        "X-Stainless-Runtime": get_python_runtime(),
-        "X-Stainless-Runtime-Version": get_python_version(),
+        "X-Isaacus-Lang": "python",
+        "X-Isaacus-Package-Version": version,
+        "X-Isaacus-OS": str(platform or get_platform()),
+        "X-Isaacus-Arch": str(get_architecture()),
+        "X-Isaacus-Runtime": get_python_runtime(),
+        "X-Isaacus-Runtime-Version": get_python_version(),
     }
 
 
@@ -2129,3 +2277,14 @@ def _merge_mappings(
     """
     merged = {**obj1, **obj2}
     return {key: value for key, value in merged.items() if not isinstance(value, Omit)}
+
+
+def merge_headers(*mappings: Mapping[str, _T]) -> Dict[str, _T]:
+    """Merge mappings of headers, whose names HTTP compares without regard to case.
+
+    In cases with duplicate names a later mapping takes precedence, with its spelling of the name.
+    """
+    merged: Dict[str, Tuple[str, _T]] = {}
+    for mapping in mappings:
+        merged.update({name.lower(): (name, value) for name, value in mapping.items()})
+    return dict(merged.values())

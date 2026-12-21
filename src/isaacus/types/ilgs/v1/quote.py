@@ -1,4 +1,4 @@
-# File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+# File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
 
 from typing import Optional
 

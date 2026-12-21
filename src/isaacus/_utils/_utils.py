@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import os
 import re
 import inspect
@@ -50,11 +51,23 @@ def extract_files(
     field name. Supported values: ``"brackets"`` (``foo[]``), ``"repeat"`` and
     ``"comma"`` (``foo``), ``"indices"`` (``foo[0]``, ``foo[1]``).
 
+    A path that ends in ``<or>`` leads to a value that may be a file or another value, and a value there that holds no file stays in the dictionary.
+
     Note: this mutates the given dictionary.
     """
     files: list[tuple[str, FileTypes]] = []
     for path in paths:
-        files.extend(_extract_items(query, path, index=0, flattened_key=None, array_format=array_format))
+        either = bool(path) and path[-1] == "<or>"
+        files.extend(
+            _extract_items(
+                query,
+                path[:-1] if either else path,
+                index=0,
+                flattened_key=None,
+                array_format=array_format,
+                either=either,
+            )
+        )
     return files
 
 
@@ -79,6 +92,7 @@ def _extract_items(
     index: int,
     flattened_key: str | None,
     array_format: ArrayFormat,
+    either: bool = False,
 ) -> list[tuple[str, FileTypes]]:
     try:
         key = path[index]
@@ -107,29 +121,31 @@ def _extract_items(
 
     index += 1
     if is_dict(obj):
-        try:
-            # Remove the field if there are no more dict keys in the path,
-            # only "<array>" traversal markers or end.
+        # `<dict>` follows every value of a map, by its own key. A key that is not present is not indicative of an error, as the given path may not point to a required field.
+        names = [name for name in obj if isinstance(name, str)] if key == "<dict>" else [key] if key in obj else []
+        extracted: list[tuple[str, FileTypes]] = []
+        for name in names:
+            item = obj[name]
+            # Remove the field if there are no more dict keys in the path, only "<array>" traversal markers or end. Where the path allows another value than a file, a value that holds no file stays a field, and a list of files and other values keeps its other values as the field.
             if all(p == "<array>" for p in path[index:]):
-                item = obj.pop(key)
-            else:
-                item = obj[key]
-        except KeyError:
-            # Key was not present in the dictionary, this is not indicative of an error
-            # as the given path may not point to a required field. We also do not want
-            # to enforce required fields as the API may differ from the spec in some cases.
-            return []
-        if flattened_key is None:
-            flattened_key = key
-        else:
-            flattened_key += f"[{key}]"
-        return _extract_items(
-            item,
-            path,
-            index=index,
-            flattened_key=flattened_key,
-            array_format=array_format,
-        )
+                if not either or _holds_files(item):
+                    del obj[name]
+                elif is_list(item) and list(path[index:]) == ["<array>"]:
+                    obj[name] = [entry for entry in item if not _holds_files(entry)]
+                    item = [entry for entry in item if _holds_files(entry)]
+                else:
+                    continue
+            extracted.extend(
+                _extract_items(
+                    item,
+                    path,
+                    index=index,
+                    flattened_key=name if flattened_key is None else f"{flattened_key}[{name}]",
+                    array_format=array_format,
+                    either=either,
+                )
+            )
+        return extracted
     elif is_list(obj):
         if key != "<array>":
             return []
@@ -144,6 +160,7 @@ def _extract_items(
                         (flattened_key if flattened_key is not None else "") + _array_suffix(array_format, array_index)
                     ),
                     array_format=array_format,
+                    either=either,
                 )
                 for array_index, item in enumerate(obj)
             ]
@@ -151,6 +168,28 @@ def _extract_items(
 
     # Something unexpected was passed, just ignore it.
     return []
+
+
+def _holds_files(obj: object) -> bool:
+    """Return whether a value is a file, or a non-empty list of values that are."""
+
+    if is_list(obj):
+        return bool(obj) and all(_holds_files(entry) for entry in obj)
+
+    # A tuple is a file only as a file name followed by file content, as `FileTypes` gives it, since a tuple is also an array of JSON values.
+    if isinstance(obj, tuple):
+        entries = cast("tuple[object, ...]", obj)
+        return (
+            2 <= len(entries) <= 4 and (entries[0] is None or isinstance(entries[0], str)) and _is_content(entries[1])
+        )
+
+    return _is_content(obj)
+
+
+def _is_content(obj: object) -> bool:
+    """Return whether a value is file content other than a tuple."""
+
+    return isinstance(obj, (bytes, io.IOBase, os.PathLike))
 
 
 def is_given(obj: _T | NotGiven | Omit) -> TypeGuard[_T]:
@@ -201,6 +240,18 @@ def is_list(obj: object) -> TypeGuard[list[object]]:
 
 def is_iterable(obj: object) -> TypeGuard[Iterable[object]]:
     return isinstance(obj, Iterable)
+
+
+def deepcopy_minimal(item: _T) -> _T:
+    """Return a copy of a value in which each mapping and list, at every depth, is a new dictionary or list; any other value, a tuple among them, is the same object."""
+
+    if is_mapping(item):
+        return cast(_T, {key: deepcopy_minimal(value) for key, value in item.items()})
+
+    if is_list(item):
+        return cast(_T, [deepcopy_minimal(entry) for entry in item])
+
+    return item
 
 
 # copied from https://github.com/Rapptz/RoboDanny
@@ -389,7 +440,7 @@ def get_required_header(headers: HeadersLike, header: str) -> str:
             if k.lower() == lower_header and isinstance(v, str):
                 return v
 
-    # to deal with the case where the header looks like Stainless-Event-Id
+    # to deal with the case where the header looks like Example-Event-Id
     intercaps_header = re.sub(r"([^\w])(\w)", lambda pat: pat.group(1) + pat.group(2).upper(), header.capitalize())
 
     for normalized_header in [header, lower_header, header.upper(), intercaps_header]:

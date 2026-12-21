@@ -1,11 +1,11 @@
 .prism.log
 .stdy.log
-_dev
+/_dev
 
 __pycache__
 .mypy_cache
 
-dist
+/dist
 
 .venv
 .idea

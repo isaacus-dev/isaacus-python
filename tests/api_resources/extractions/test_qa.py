@@ -1,4 +1,4 @@
-# File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+# File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class TestQA:
         )
 
         assert response.is_closed is True
-        assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+        assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
         qa = response.parse()
         assert_matches_type(AnswerExtractionResponse, qa, path=["response"])
 
@@ -75,7 +75,7 @@ class TestQA:
             ],
         ) as response:
             assert not response.is_closed
-            assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+            assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
 
             qa = response.parse()
             assert_matches_type(AnswerExtractionResponse, qa, path=["response"])
@@ -131,7 +131,7 @@ class TestAsyncQA:
         )
 
         assert response.is_closed is True
-        assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+        assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
         qa = await response.parse()
         assert_matches_type(AnswerExtractionResponse, qa, path=["response"])
 
@@ -146,7 +146,7 @@ class TestAsyncQA:
             ],
         ) as response:
             assert not response.is_closed
-            assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+            assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
 
             qa = await response.parse()
             assert_matches_type(AnswerExtractionResponse, qa, path=["response"])

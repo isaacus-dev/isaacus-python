@@ -41,6 +41,34 @@ def test_top_level_file_array() -> None:
     assert query == {"title": "hello"}
 
 
+def test_map_of_files() -> None:
+    query = {"one": b"a", "two": [b"b", b"c"], "title": "hello", "nested": {"file": b"d"}}
+    assert extract_files(query, paths=[["<dict>", "<or>"], ["<dict>", "file", "<or>"]], array_format="repeat") == [
+        ("one", b"a"),
+        ("two", b"b"),
+        ("two", b"c"),
+        ("nested[file]", b"d"),
+    ]
+    assert query == {"title": "hello", "nested": {}}
+
+
+def test_keeps_text_where_a_file_may_be_text() -> None:
+    query: dict[str, object] = {"source": "https://example.com/a.txt", "files": ["https://example.com/b.txt", b"c"]}
+    assert extract_files(query, paths=[["source", "<or>"], ["files", "<array>", "<or>"]]) == [("files[]", b"c")]
+    assert query == {"source": "https://example.com/a.txt", "files": ["https://example.com/b.txt"]}
+
+
+def test_rejects_text_where_only_a_file_may_be() -> None:
+    with pytest.raises(RuntimeError, match="Expected entry at `source`"):
+        extract_files({"source": "a.txt"}, paths=[["source"]])
+
+
+def test_keeps_a_tuple_that_is_no_file() -> None:
+    query: dict[str, object] = {"pair": ([1, 2], "a"), "named": ("a.txt", b"x")}
+    assert extract_files(query, paths=[["pair", "<or>"], ["named", "<or>"]]) == [("named", ("a.txt", b"x"))]
+    assert query == {"pair": ([1, 2], "a")}
+
+
 @pytest.mark.parametrize(
     "query,paths,expected",
     [

@@ -1,4 +1,4 @@
-# File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+# File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from isaacus import Isaacus, AsyncIsaacus, APIResponseValidationError
 from isaacus._types import Omit
 from isaacus._utils import asyncify
 from isaacus._models import BaseModel, FinalRequestOptions
+from isaacus._response import BinaryAPIResponse, AsyncBinaryAPIResponse
 from isaacus._exceptions import IsaacusError, APIStatusError, APITimeoutError, APIResponseValidationError
 from isaacus._base_client import (
     DEFAULT_TIMEOUT,
@@ -132,6 +133,20 @@ class TestIsaacus:
         assert isinstance(response, httpx.Response)
         assert response.json() == {"foo": "bar"}
 
+    @pytest.mark.respx(base_url=base_url)
+    def test_binary_response_without_content(self, respx_mock: MockRouter, client: Isaacus) -> None:
+        # A binary method declares a body, so a 204 or 205 is no value, and an empty body of another status is an error.
+        for status in (204, 205):
+            respx_mock.post("/foo").mock(return_value=httpx.Response(status))
+            response: object = client.post("/foo", cast_to=BinaryAPIResponse)
+
+            assert response is None
+
+        respx_mock.post("/foo").mock(return_value=httpx.Response(200))
+
+        with pytest.raises(APIResponseValidationError, match="Expected a response body"):
+            client.post("/foo", cast_to=BinaryAPIResponse)
+
     def test_copy(self, client: Isaacus) -> None:
         copied = client.copy()
         assert id(copied) != id(client)
@@ -167,13 +182,13 @@ class TestIsaacus:
         assert copied.default_headers["X-Foo"] == "bar"
 
         # merges already given headers
-        copied = client.copy(default_headers={"X-Bar": "stainless"})
+        copied = client.copy(default_headers={"X-Bar": "pristine-sdk"})
         assert copied.default_headers["X-Foo"] == "bar"
-        assert copied.default_headers["X-Bar"] == "stainless"
+        assert copied.default_headers["X-Bar"] == "pristine-sdk"
 
         # uses new values for any already given headers
-        copied = client.copy(default_headers={"X-Foo": "stainless"})
-        assert copied.default_headers["X-Foo"] == "stainless"
+        copied = client.copy(default_headers={"X-Foo": "pristine-sdk"})
+        assert copied.default_headers["X-Foo"] == "pristine-sdk"
 
         # set_default_headers
 
@@ -202,14 +217,14 @@ class TestIsaacus:
         assert _get_params(copied)["foo"] == "bar"
 
         # merges already given params
-        copied = client.copy(default_query={"bar": "stainless"})
+        copied = client.copy(default_query={"bar": "pristine-sdk"})
         params = _get_params(copied)
         assert params["foo"] == "bar"
-        assert params["bar"] == "stainless"
+        assert params["bar"] == "pristine-sdk"
 
         # uses new values for any already given headers
-        copied = client.copy(default_query={"foo": "stainless"})
-        assert _get_params(copied)["foo"] == "stainless"
+        copied = client.copy(default_query={"foo": "pristine-sdk"})
+        assert _get_params(copied)["foo"] == "pristine-sdk"
 
         # set_default_query
 
@@ -379,20 +394,20 @@ class TestIsaacus:
         )
         request = test_client._build_request(FinalRequestOptions(method="get", url="/foo"))
         assert request.headers.get("x-foo") == "bar"
-        assert request.headers.get("x-stainless-lang") == "python"
+        assert request.headers.get("x-isaacus-lang") == "python"
 
         test_client2 = Isaacus(
             base_url=base_url,
             api_key=api_key,
             _strict_response_validation=True,
             default_headers={
-                "X-Foo": "stainless",
-                "X-Stainless-Lang": "my-overriding-header",
+                "X-Foo": "pristine-sdk",
+                "X-Isaacus-Lang": "my-overriding-header",
             },
         )
         request = test_client2._build_request(FinalRequestOptions(method="get", url="/foo"))
-        assert request.headers.get("x-foo") == "stainless"
-        assert request.headers.get("x-stainless-lang") == "my-overriding-header"
+        assert request.headers.get("x-foo") == "pristine-sdk"
+        assert request.headers.get("x-isaacus-lang") == "my-overriding-header"
 
         test_client.close()
         test_client2.close()
@@ -701,10 +716,15 @@ class TestIsaacus:
     def test_base_url_setter(self) -> None:
         client = Isaacus(base_url="https://example.com/from_init", api_key=api_key, _strict_response_validation=True)
         assert client.base_url == "https://example.com/from_init/"
+        request = client._build_request(FinalRequestOptions(method="get", url="/foo"))
+        assert request.url == "https://example.com/from_init/foo"
 
         client.base_url = "https://example.com/from_setter"  # type: ignore[assignment]
 
         assert client.base_url == "https://example.com/from_setter/"
+        # A request for the same path after the base URL changes goes to the new one.
+        request = client._build_request(FinalRequestOptions(method="get", url="/foo"))
+        assert request.url == "https://example.com/from_setter/foo"
 
         client.close()
 
@@ -927,7 +947,7 @@ class TestIsaacus:
         )
 
         assert response.retries_taken == failures_before_success
-        assert int(response.http_request.headers.get("x-stainless-retry-count")) == failures_before_success
+        assert int(response.http_request.headers.get("x-isaacus-retry-count")) == failures_before_success
 
     @pytest.mark.parametrize("failures_before_success", [0, 2, 4])
     @mock.patch("isaacus._base_client.BaseClient._calculate_retry_timeout", _low_retry_timeout)
@@ -951,10 +971,10 @@ class TestIsaacus:
         response = client.embeddings.with_raw_response.create(
             model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
-            extra_headers={"x-stainless-retry-count": Omit()},
+            extra_headers={"x-isaacus-retry-count": Omit()},
         )
 
-        assert len(response.http_request.headers.get_list("x-stainless-retry-count")) == 0
+        assert len(response.http_request.headers.get_list("x-isaacus-retry-count")) == 0
 
     @pytest.mark.parametrize("failures_before_success", [0, 2, 4])
     @mock.patch("isaacus._base_client.BaseClient._calculate_retry_timeout", _low_retry_timeout)
@@ -978,10 +998,10 @@ class TestIsaacus:
         response = client.embeddings.with_raw_response.create(
             model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
-            extra_headers={"x-stainless-retry-count": "42"},
+            extra_headers={"x-isaacus-retry-count": "42"},
         )
 
-        assert response.http_request.headers.get("x-stainless-retry-count") == "42"
+        assert response.http_request.headers.get("x-isaacus-retry-count") == "42"
 
     def test_proxy_environment_variables(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Test that the proxy environment variables are set correctly
@@ -1060,6 +1080,20 @@ class TestAsyncIsaacus:
         assert isinstance(response, httpx.Response)
         assert response.json() == {"foo": "bar"}
 
+    @pytest.mark.respx(base_url=base_url)
+    async def test_binary_response_without_content(self, respx_mock: MockRouter, async_client: AsyncIsaacus) -> None:
+        # A binary method declares a body, so a 204 or 205 is no value, and an empty body of another status is an error.
+        for status in (204, 205):
+            respx_mock.post("/foo").mock(return_value=httpx.Response(status))
+            response: object = await async_client.post("/foo", cast_to=AsyncBinaryAPIResponse)
+
+            assert response is None
+
+        respx_mock.post("/foo").mock(return_value=httpx.Response(200))
+
+        with pytest.raises(APIResponseValidationError, match="Expected a response body"):
+            await async_client.post("/foo", cast_to=AsyncBinaryAPIResponse)
+
     def test_copy(self, async_client: AsyncIsaacus) -> None:
         copied = async_client.copy()
         assert id(copied) != id(async_client)
@@ -1095,13 +1129,13 @@ class TestAsyncIsaacus:
         assert copied.default_headers["X-Foo"] == "bar"
 
         # merges already given headers
-        copied = client.copy(default_headers={"X-Bar": "stainless"})
+        copied = client.copy(default_headers={"X-Bar": "pristine-sdk"})
         assert copied.default_headers["X-Foo"] == "bar"
-        assert copied.default_headers["X-Bar"] == "stainless"
+        assert copied.default_headers["X-Bar"] == "pristine-sdk"
 
         # uses new values for any already given headers
-        copied = client.copy(default_headers={"X-Foo": "stainless"})
-        assert copied.default_headers["X-Foo"] == "stainless"
+        copied = client.copy(default_headers={"X-Foo": "pristine-sdk"})
+        assert copied.default_headers["X-Foo"] == "pristine-sdk"
 
         # set_default_headers
 
@@ -1130,14 +1164,14 @@ class TestAsyncIsaacus:
         assert _get_params(copied)["foo"] == "bar"
 
         # merges already given params
-        copied = client.copy(default_query={"bar": "stainless"})
+        copied = client.copy(default_query={"bar": "pristine-sdk"})
         params = _get_params(copied)
         assert params["foo"] == "bar"
-        assert params["bar"] == "stainless"
+        assert params["bar"] == "pristine-sdk"
 
         # uses new values for any already given headers
-        copied = client.copy(default_query={"foo": "stainless"})
-        assert _get_params(copied)["foo"] == "stainless"
+        copied = client.copy(default_query={"foo": "pristine-sdk"})
+        assert _get_params(copied)["foo"] == "pristine-sdk"
 
         # set_default_query
 
@@ -1311,20 +1345,20 @@ class TestAsyncIsaacus:
         )
         request = test_client._build_request(FinalRequestOptions(method="get", url="/foo"))
         assert request.headers.get("x-foo") == "bar"
-        assert request.headers.get("x-stainless-lang") == "python"
+        assert request.headers.get("x-isaacus-lang") == "python"
 
         test_client2 = AsyncIsaacus(
             base_url=base_url,
             api_key=api_key,
             _strict_response_validation=True,
             default_headers={
-                "X-Foo": "stainless",
-                "X-Stainless-Lang": "my-overriding-header",
+                "X-Foo": "pristine-sdk",
+                "X-Isaacus-Lang": "my-overriding-header",
             },
         )
         request = test_client2._build_request(FinalRequestOptions(method="get", url="/foo"))
-        assert request.headers.get("x-foo") == "stainless"
-        assert request.headers.get("x-stainless-lang") == "my-overriding-header"
+        assert request.headers.get("x-foo") == "pristine-sdk"
+        assert request.headers.get("x-isaacus-lang") == "my-overriding-header"
 
         await test_client.close()
         await test_client2.close()
@@ -1639,10 +1673,15 @@ class TestAsyncIsaacus:
             base_url="https://example.com/from_init", api_key=api_key, _strict_response_validation=True
         )
         assert client.base_url == "https://example.com/from_init/"
+        request = client._build_request(FinalRequestOptions(method="get", url="/foo"))
+        assert request.url == "https://example.com/from_init/foo"
 
         client.base_url = "https://example.com/from_setter"  # type: ignore[assignment]
 
         assert client.base_url == "https://example.com/from_setter/"
+        # A request for the same path after the base URL changes goes to the new one.
+        request = client._build_request(FinalRequestOptions(method="get", url="/foo"))
+        assert request.url == "https://example.com/from_setter/foo"
 
         await client.close()
 
@@ -1876,7 +1915,7 @@ class TestAsyncIsaacus:
         )
 
         assert response.retries_taken == failures_before_success
-        assert int(response.http_request.headers.get("x-stainless-retry-count")) == failures_before_success
+        assert int(response.http_request.headers.get("x-isaacus-retry-count")) == failures_before_success
 
     @pytest.mark.parametrize("failures_before_success", [0, 2, 4])
     @mock.patch("isaacus._base_client.BaseClient._calculate_retry_timeout", _low_retry_timeout)
@@ -1900,10 +1939,10 @@ class TestAsyncIsaacus:
         response = await client.embeddings.with_raw_response.create(
             model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
-            extra_headers={"x-stainless-retry-count": Omit()},
+            extra_headers={"x-isaacus-retry-count": Omit()},
         )
 
-        assert len(response.http_request.headers.get_list("x-stainless-retry-count")) == 0
+        assert len(response.http_request.headers.get_list("x-isaacus-retry-count")) == 0
 
     @pytest.mark.parametrize("failures_before_success", [0, 2, 4])
     @mock.patch("isaacus._base_client.BaseClient._calculate_retry_timeout", _low_retry_timeout)
@@ -1927,10 +1966,10 @@ class TestAsyncIsaacus:
         response = await client.embeddings.with_raw_response.create(
             model="kanon-2.5-embedder",
             texts=["Are restraints of trade enforceable under English law?", "What is a non-compete clause?"],
-            extra_headers={"x-stainless-retry-count": "42"},
+            extra_headers={"x-isaacus-retry-count": "42"},
         )
 
-        assert response.http_request.headers.get("x-stainless-retry-count") == "42"
+        assert response.http_request.headers.get("x-isaacus-retry-count") == "42"
 
     async def test_get_platform(self) -> None:
         platform = await asyncify(get_platform)()

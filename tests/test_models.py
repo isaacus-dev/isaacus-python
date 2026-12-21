@@ -1,5 +1,5 @@
 import json
-from typing import TYPE_CHECKING, Any, Dict, List, Union, Iterable, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union, Iterable, Optional, cast
 from datetime import datetime, timezone
 from collections import deque
 from typing_extensions import Literal, Annotated, TypedDict, TypeAliasType
@@ -403,6 +403,17 @@ def test_double_nested_union() -> None:
     # TODO: test mismatched type
 
 
+def test_tuple_of_models() -> None:
+    class Model(BaseModel):
+        pair: Tuple[str, BasicModel]
+
+    m = Model.construct(pair=["a", {"foo": "b"}])
+    assert m.pair[0] == "a"
+    assert isinstance(m.pair, tuple)
+    assert isinstance(m.pair[1], BasicModel)
+    assert m.pair[1].foo == "b"
+
+
 def test_union_of_dict() -> None:
     class SubModel1(BaseModel):
         name: str
@@ -601,6 +612,18 @@ def test_to_json() -> None:
             m.to_json(warnings=False)
 
 
+def test_construct_reads_a_key_into_its_field_and_not_as_an_extra_value() -> None:
+    class Model(BaseModel):
+        from_: Optional[str] = Field(alias="from", default=None)
+
+    m = cast(Model, construct_type(value={"from": "a", "other": "b"}, type_=Model))
+    m.from_ = "c"
+
+    assert m.to_dict() == {"from": "c", "other": "b"}
+    assert m.to_json(indent=None).count('"from"') == 1
+    assert "from" not in m.model_dump()
+
+
 def test_forwards_compat_model_dump_json_method() -> None:
     class Model(BaseModel):
         foo: Optional[str] = Field(alias="FOO", default=None)
@@ -797,6 +820,29 @@ def test_discriminated_unions_overlapping_discriminators_invalid_data() -> None:
     assert m.data == "foo"  # type: ignore[comparison-overlap]
 
 
+def test_discriminated_unions_overlapping_discriminators_valid_data() -> None:
+    class A(BaseModel):
+        type: Literal["a"]
+
+        data: int
+
+    class B(BaseModel):
+        type: Literal["a"]
+
+        data: List[str]
+
+    class C(BaseModel):
+        type: Literal["a"]
+
+        data: Dict[str, int]
+
+    union = cast(Any, Annotated[Union[A, B, C], PropertyInfo(discriminator="type")])
+
+    assert isinstance(construct_type(value={"type": "a", "data": 1}, type_=union), A)
+    assert isinstance(construct_type(value={"type": "a", "data": ["x"]}, type_=union), B)
+    assert isinstance(construct_type(value={"type": "a", "data": {"k": 1}}, type_=union), C)
+
+
 def test_discriminated_unions_invalid_data_uses_cache() -> None:
     class A(BaseModel):
         type: Literal["a"]
@@ -819,7 +865,7 @@ def test_discriminated_unions_invalid_data_uses_cache() -> None:
     assert m.type == "b"
     assert m.data == "foo"  # type: ignore[comparison-overlap]
 
-    discriminator = DISCRIMINATOR_CACHE.get(UnionType)
+    discriminator = DISCRIMINATOR_CACHE.get(UnionType, {}).get(("type", ()))
     assert discriminator is not None
 
     m = construct_type(
@@ -831,7 +877,41 @@ def test_discriminated_unions_invalid_data_uses_cache() -> None:
 
     # if the discriminator details object stays the same between invocations then
     # we hit the cache
-    assert DISCRIMINATOR_CACHE.get(UnionType) is discriminator
+    assert DISCRIMINATOR_CACHE.get(UnionType, {}).get(("type", ())) is discriminator
+
+
+def test_discriminated_unions_follow_the_mapping_where_every_variant_matches() -> None:
+    class A(BaseModel):
+        kind: Optional[str] = None
+
+    class B(BaseModel):
+        kind: Optional[str] = None
+
+    UnionType = cast(Any, Union[A, B])
+
+    for value, expected in (("a", A), ("b", B)):
+        m = construct_type(
+            value={"kind": value},
+            type_=cast(Any, Annotated[UnionType, PropertyInfo(discriminator="kind", mapping={"a": "A", "b": "B"})]),
+        )
+        assert isinstance(m, expected)
+
+    # The same union under another mapping is discriminated by that mapping.
+    m = construct_type(
+        value={"kind": "a"},
+        type_=cast(Any, Annotated[UnionType, PropertyInfo(discriminator="kind", mapping={"a": "B"})]),
+    )
+    assert isinstance(m, B)
+
+    # A variant that is itself a union is flattened into the union, and the mapping still names each class.
+    class C(BaseModel):
+        kind: Optional[str] = None
+
+    m = construct_type(
+        value={"kind": "c"},
+        type_=cast(Any, Annotated[Union[Union[A, B], C], PropertyInfo(discriminator="kind", mapping={"c": "C"})]),
+    )
+    assert isinstance(m, C)
 
 
 @pytest.mark.skipif(PYDANTIC_V1, reason="TypeAliasType is not supported in Pydantic v1")

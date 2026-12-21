@@ -5,7 +5,10 @@ from typing import (
     Any,
     Mapping,
     Callable,
+    Sequence,
+    cast,
 )
+from datetime import date, datetime
 from urllib.parse import quote
 
 # Matches '.' or '..' where each dot is either literal or percent-encoded (%2e / %2E).
@@ -15,15 +18,71 @@ _PLACEHOLDER_RE = re.compile(r"\{(\w+)\}")
 
 
 def _quote_path_segment_part(value: str) -> str:
-    """Percent-encode `value` for use in a URI path segment.
-
-    Considers characters not in `pchar` set from RFC 3986 §3.3 to be unsafe.
-    https://datatracker.ietf.org/doc/html/rfc3986#section-3.3
-    """
-    # quote() already treats unreserved characters (letters, digits, and -._~)
-    # as safe, so we only need to add sub-delims, ':', and '@'.
-    # Notably, unlike the default `safe` for quote(), / is unsafe and must be quoted.
+    """Percent-encode `value` for use in a URI path segment: every character but those RFC 3986 §3.3 allows in a segment, the unreserved ones, the sub-delimiters, `:`, and `@`."""
     return quote(value, safe="!$&'()*+,;=:@")
+
+
+class PathValue(str):
+    """A path parameter written in an OpenAPI style, and percent-encoded already."""
+
+
+def _path_text(name: str, item: object) -> str:
+    """Return a single value of a path parameter percent-encoded: a Boolean in lowercase, `None` as nothing, a date or time in ISO 8601, anything else as `str()` writes it."""
+    if isinstance(item, (list, tuple, Mapping)):
+        raise TypeError(
+            f"The path parameter {name} has a list or mapping inside a list or mapping, which its style cannot serialize."
+        )
+
+    if item is True:
+        return "true"
+
+    if item is False:
+        return "false"
+
+    if isinstance(item, (datetime, date)):
+        return quote(item.isoformat(), safe="")
+
+    return "" if item is None else quote(str(item), safe="")
+
+
+def path_value(name: str, value: object, *, style: str = "simple", explode: bool = False) -> PathValue:
+    """Return a path parameter written in OpenAPI's `simple`, `label`, or `matrix` style, or as JSON for `json`, as RFC 6570 expands it.
+
+    An array joins its items, and an object its properties' names and values, with commas, or, where it explodes, joins `name=value` pairs, and the label and matrix styles separate exploded items with `.` and `;name=`.
+    """
+    if style == "json":
+        # NOTE(impl): imported here, since `_json` imports `_compat`, which imports this package.
+        from ._json import openapi_dumps
+
+        return PathValue(quote(openapi_dumps(value).decode(), safe=""))
+
+    prefix = {"label": ".", "matrix": ";"}.get(style, "")
+    key = quote(name, safe="")
+
+    if isinstance(value, Mapping):
+        entries = [(str(k), v) for k, v in cast("Mapping[object, object]", value).items() if v is not None]
+
+        if explode:
+            joiner = {"label": ".", "matrix": ";"}.get(style, ",")
+            return PathValue(prefix + joiner.join(f"{quote(k, safe='')}={_path_text(name, v)}" for k, v in entries))
+
+        joined = ",".join(part for k, v in entries for part in (quote(k, safe=""), _path_text(name, v)))
+        return PathValue(f";{key}={joined}" if style == "matrix" else prefix + joined)
+
+    if isinstance(value, (list, tuple)):
+        items = [_path_text(name, item) for item in cast("Sequence[object]", value) if item is not None]
+
+        if style == "matrix":
+            return PathValue("".join(f";{key}={item}" for item in items) if explode else f";{key}={','.join(items)}")
+
+        return PathValue(prefix + ("." if explode and style == "label" else ",").join(items))
+
+    text = _path_text(name, value)
+
+    if style == "matrix":
+        return PathValue(f";{key}={text}" if text else f";{key}")
+
+    return PathValue(prefix + text)
 
 
 def _quote_query_part(value: str) -> str:
@@ -65,10 +124,14 @@ def _interpolate(
         if name not in values:
             raise KeyError(f"a value for placeholder {{{name}}} was not provided")
         val = values[name]
-        if val is None:
+        if isinstance(val, PathValue):
+            parts[i] = val
+        elif val is None:
             parts[i] = "null"
         elif isinstance(val, bool):
             parts[i] = "true" if val else "false"
+        elif isinstance(val, (datetime, date)):
+            parts[i] = quoter(val.isoformat())
         else:
             parts[i] = quoter(str(values[name]))
 

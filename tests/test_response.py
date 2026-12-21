@@ -1,12 +1,13 @@
 import json
+import datetime
 from typing import Any, List, Union, cast
-from typing_extensions import Annotated
+from typing_extensions import Literal, Annotated
 
 import httpx
 import pytest
 import pydantic
 
-from isaacus import Isaacus, BaseModel, AsyncIsaacus
+from isaacus import Isaacus, BaseModel, AsyncIsaacus, APIResponseValidationError
 from isaacus._response import (
     APIResponse,
     BaseAPIResponse,
@@ -238,6 +239,86 @@ async def test_async_response_parse_bool(client: AsyncIsaacus, content: str, exp
 
     result = await response.parse(to=bool)
     assert result is expected
+
+
+@pytest.mark.parametrize(
+    "to, content, expected",
+    [
+        (str, b'"a \\"quoted\\" word"', 'a "quoted" word'),
+        (int, b"7.0", 7),
+        (float, b"2", 2.0),
+        (bool, b"false", False),
+        (Literal["a", "b"], b'"b"', "b"),
+        (datetime.date, b'"2026-11-23"', datetime.date(2026, 11, 23)),
+        (
+            datetime.datetime,
+            b'"2026-11-23T10:00:00Z"',
+            datetime.datetime(2026, 11, 23, 10, tzinfo=datetime.timezone.utc),
+        ),
+    ],
+)
+def test_response_parse_json_value(client: Isaacus, to: Any, content: bytes, expected: object) -> None:
+    response = APIResponse(
+        raw=httpx.Response(200, content=content, headers={"Content-Type": "application/json"}),
+        client=client,
+        stream=False,
+        stream_cls=None,
+        cast_to=str,
+        options=FinalRequestOptions.construct(method="get", url="/foo"),
+    )
+
+    assert response.parse(to=to) == expected
+
+
+@pytest.mark.parametrize("client", [False], indirect=True)  # loose validation
+def test_response_parse_json_value_of_another_type_is_kept(client: Isaacus) -> None:
+    response = APIResponse(
+        raw=httpx.Response(200, content=b'"false"', headers={"Content-Type": "application/json"}),
+        client=client,
+        stream=False,
+        stream_cls=None,
+        cast_to=str,
+        options=FinalRequestOptions.construct(method="get", url="/foo"),
+    )
+
+    assert response.parse(to=bool) == "false"
+
+
+def test_response_parse_text_keeps_quotes(client: Isaacus) -> None:
+    response = APIResponse(
+        raw=httpx.Response(200, content=b'"quoted"', headers={"Content-Type": "text/plain"}),
+        client=client,
+        stream=False,
+        stream_cls=None,
+        cast_to=str,
+        options=FinalRequestOptions.construct(method="get", url="/foo"),
+    )
+
+    assert response.parse() == '"quoted"'
+
+
+def test_response_parse_empty_body(client: Isaacus) -> None:
+    def parse(status: int, to: Any, **options: Any) -> object:
+        # The request asks for text, which does not decide what an empty body is.
+        request = httpx.Request("GET", "https://example.invalid/foo", headers={"Accept": "text/plain"})
+        response = APIResponse(
+            raw=httpx.Response(status, content=b"", request=request),
+            client=client,
+            stream=False,
+            stream_cls=None,
+            cast_to=str,
+            options=FinalRequestOptions.construct(method="get", url="/foo", **options),
+        )
+
+        return response.parse(to=to)
+
+    # An empty body is an error for a method that declares a body, whatever its type, but no value in a 204 or 205 response.
+    for to in (CustomModel, str, int, bool, bytes):
+        with pytest.raises(APIResponseValidationError, match="Expected a response body"):
+            parse(200, to)
+
+    assert parse(204, CustomModel) is None
+    assert parse(205, int) is None
 
 
 class OtherModel(BaseModel):

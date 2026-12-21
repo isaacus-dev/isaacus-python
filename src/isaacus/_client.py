@@ -1,4 +1,4 @@
-# File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+# File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import httpx
 from . import _exceptions
 from ._qs import Querystring
 from ._types import (
-    Omit,
     Timeout,
     NotGiven,
     Transport,
@@ -163,13 +162,10 @@ class Isaacus(SyncAPIClient):
         api_key = self.api_key
         return {"Authorization": f"Bearer {api_key}"}
 
-    @property
     @override
-    def default_headers(self) -> dict[str, str | Omit]:
+    def _added_default_headers(self) -> dict[str, str]:
         return {
-            **super().default_headers,
-            "X-Stainless-Async": "false",
-            **self._custom_headers,
+            "X-Isaacus-Async": "false",
         }
 
     def copy(
@@ -209,7 +205,7 @@ class Isaacus(SyncAPIClient):
 
         http_client = http_client or self._client
         return self.__class__(
-            api_key=api_key or self.api_key,
+            api_key=api_key if api_key is not None else self.api_key,
             base_url=base_url or self.base_url,
             timeout=self.timeout if isinstance(timeout, NotGiven) else timeout,
             http_client=http_client,
@@ -375,13 +371,10 @@ class AsyncIsaacus(AsyncAPIClient):
         api_key = self.api_key
         return {"Authorization": f"Bearer {api_key}"}
 
-    @property
     @override
-    def default_headers(self) -> dict[str, str | Omit]:
+    def _added_default_headers(self) -> dict[str, str]:
         return {
-            **super().default_headers,
-            "X-Stainless-Async": f"async:{get_async_library()}",
-            **self._custom_headers,
+            "X-Isaacus-Async": f"async:{get_async_library()}",
         }
 
     def copy(
@@ -421,7 +414,7 @@ class AsyncIsaacus(AsyncAPIClient):
 
         http_client = http_client or self._client
         return self.__class__(
-            api_key=api_key or self.api_key,
+            api_key=api_key if api_key is not None else self.api_key,
             base_url=base_url or self.base_url,
             timeout=self.timeout if isinstance(timeout, NotGiven) else timeout,
             http_client=http_client,

@@ -12,7 +12,7 @@ Methods:
 
 # Classifications
 
-## [Universal](src/isaacus/resources/classifications/api.md)
+## [Universal](src/isaacus/resources/classifications/universal/api.md)
 
 # Rerankings
 
@@ -28,7 +28,7 @@ Methods:
 
 # Extractions
 
-## [QA](src/isaacus/resources/extractions/api.md)
+## [QA](src/isaacus/resources/extractions/qa/api.md)
 
 # Enrichments
 
@@ -44,4 +44,4 @@ Methods:
 
 # ILGS
 
-## [v1](src/isaacus/resources/api.md)
+## [v1](src/isaacus/resources/ilgs/v1/api.md)

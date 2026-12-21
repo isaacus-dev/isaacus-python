@@ -76,6 +76,23 @@ def _transform_file(file: FileTypes) -> HttpxFileTypes:
     raise TypeError(f"Expected file types input to be a FileContent type or to be a tuple")
 
 
+def typed_file(file: HttpxFileTypes, content_type: str | None) -> HttpxFileTypes:
+    """Return a file of a multipart body with `content_type` as its content type, unless it has one of its own or `content_type` is `None`. A file without a name is named as `httpx` names it."""
+    if content_type is None:
+        return file
+
+    if isinstance(file, tuple):
+        if len(file) == 4:
+            return file if file[2] is not None else (file[0], file[1], content_type, file[3])
+
+        if len(file) == 3:
+            return file if file[2] is not None else (file[0], file[1], content_type)
+
+        return (file[0], file[1], content_type)
+
+    return (pathlib.Path(str(getattr(file, "name", "upload"))).name, file, content_type)
+
+
 def read_file_content(file: FileContent) -> HttpxFileContent:
     if isinstance(file, os.PathLike):
         return pathlib.Path(file).read_bytes()
@@ -160,8 +177,9 @@ def _deepcopy_with_paths(item: _T, paths: Sequence[Sequence[str]], index: int) -
 
         result = dict(item)
         for key, subpaths in key_to_paths.items():
-            if key in result:
-                result[key] = _deepcopy_with_paths(result[key], subpaths, index + 1)
+            # `<dict>` continues through every value of a map.
+            for name in list(result) if key == "<dict>" else [key] if key in result else []:
+                result[name] = _deepcopy_with_paths(result[name], subpaths, index + 1)
         return cast(_T, result)
     if is_list(item):
         array_paths = [path for path in paths if index < len(path) and path[index] == "<array>"]

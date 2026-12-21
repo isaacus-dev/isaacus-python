@@ -26,10 +26,11 @@ import pydantic
 
 from ._types import NoneType
 from ._utils import is_given, extract_type_arg, is_annotated_type, is_type_alias_type, extract_type_var_from_base
-from ._models import BaseModel, is_basemodel
+from ._models import BaseModel, _InferredV1, is_basemodel
 from ._constants import RAW_RESPONSE_HEADER, OVERRIDE_CAST_TO_HEADER
 from ._streaming import Stream, AsyncStream, is_stream_class_type, extract_stream_chunk_type
 from ._exceptions import IsaacusError, APIResponseValidationError
+from ._utils._json import is_json_media
 
 if TYPE_CHECKING:
     from ._models import FinalRequestOptions
@@ -132,7 +133,8 @@ class BaseAPIResponse(Generic[R]):
         if is_type_alias_type(cast_to):
             cast_to = cast_to.__value__  # type: ignore[unreachable]
 
-        # unwrap `Annotated[T, ...]` -> `T`
+        # unwrap `Annotated[T, ...]` -> `T`, keeping the annotated type to build a JSON value with, as its metadata, such as a union's discriminator, decides the value
+        annotated = cast_to
         if cast_to and is_annotated_type(cast_to):
             cast_to = extract_type_arg(cast_to, 0)
 
@@ -185,20 +187,6 @@ class BaseAPIResponse(Generic[R]):
             return cast(R, None)
 
         response = self.http_response
-        if cast_to == str:
-            return cast(R, response.text)
-
-        if cast_to == bytes:
-            return cast(R, response.content)
-
-        if cast_to == int:
-            return cast(R, int(response.text))
-
-        if cast_to == float:
-            return cast(R, float(response.text))
-
-        if cast_to == bool:
-            return cast(R, response.text.lower() == "true")
 
         if origin == APIResponse:
             raise RuntimeError("Unexpected state - cast_to is `APIResponse`")
@@ -222,21 +210,70 @@ class BaseAPIResponse(Generic[R]):
         ):
             raise TypeError("Pydantic models must subclass our base model type, e.g. `from isaacus import BaseModel`")
 
+        # A 204 or 205 response has no content, as RFC 9110 has it, so it is no value, or a page of no items.
+        if response.status_code in (204, 205):
+            # NOTE(impl): `_base_client` imports this module, so its page class is imported only once both are loaded.
+            from ._base_client import BasePage
+
+            page = cast(Any, origin)
+
+            if inspect.isclass(page) and issubclass(page, BasePage):
+                return cast(
+                    R, self._client._process_response_data(data={}, cast_to=cast(Any, cast_to), response=response)
+                )
+
+            return cast(R, None)
+
+        # Any other response of a method that declares a body has one, so an empty body is an error although the request succeeded.
+        if not response.content:
+            raise APIResponseValidationError(
+                response=response,
+                body=None,
+                message="Expected a response body, as the API declares one, but received none.",
+            )
+
+        # A string, number, or Boolean sent as JSON is read as JSON, so that the quotes and escapes of a string are not part of its value. A value of another type is validated or kept as it is, as a property of a model is, so that the string `"false"` is not `True`.
+        if cast_to in (str, int, float, bool) and is_json_media(
+            response.headers.get("content-type", "*").split(";")[0]
+        ):
+            return cast(
+                R, self._client._process_response_data(data=response.json(), cast_to=cast_to, response=response)
+            )
+
+        if cast_to == str:
+            return cast(R, response.text)
+
+        if cast_to == bytes:
+            return cast(R, response.content)
+
+        if cast_to == int:
+            return cast(R, int(response.text))
+
+        if cast_to == float:
+            return cast(R, float(response.text))
+
+        if cast_to == bool:
+            return cast(R, response.text.lower() == "true")
+
+        # A literal is no class, and is read as a model is, as is a date or a time, and an array or a map kept by `Inferred` as Pydantic 1 reads it.
         if (
             cast_to is not object
+            and not origin is Union
+            and inspect.isclass(
+                origin  # pyright: ignore[reportUnknownArgumentType]
+            )
             and not origin is list
             and not origin is dict
-            and not origin is Union
-            and not issubclass(origin, BaseModel)
+            and not issubclass(origin, (BaseModel, datetime.date, _InferredV1))
         ):
             raise RuntimeError(
-                f"Unsupported type, expected {cast_to} to be a subclass of {BaseModel}, {dict}, {list}, {Union}, {NoneType}, {str} or {httpx.Response}."
+                f"Unsupported type, expected {cast_to} to be a literal, a date or time, or a subclass of {BaseModel}, {dict}, {list}, {Union}, {NoneType}, {str} or {httpx.Response}."
             )
 
         # split is required to handle cases where additional information is included
         # in the response, e.g. application/json; charset=utf-8
         content_type, *_ = response.headers.get("content-type", "*").split(";")
-        if not content_type.endswith("json"):
+        if not is_json_media(content_type):
             if is_basemodel(cast_to):
                 try:
                     data = response.json()
@@ -265,7 +302,7 @@ class BaseAPIResponse(Generic[R]):
 
         return self._client._process_response_data(
             data=data,
-            cast_to=cast_to,  # type: ignore
+            cast_to=annotated,  # type: ignore
             response=response,
         )
 
@@ -316,7 +353,8 @@ class APIResponse(BaseAPIResponse[R]):
             self.read()
 
         parsed = self._parse(to=to)
-        if is_given(self._options.post_parser):
+        # A response with no body is `None`, which has no envelope to unwrap.
+        if is_given(self._options.post_parser) and parsed is not None:
             parsed = self._options.post_parser(parsed)
 
         self._parsed_by_type[cache_key] = parsed
@@ -416,7 +454,8 @@ class AsyncAPIResponse(BaseAPIResponse[R]):
             await self.read()
 
         parsed = self._parse(to=to)
-        if is_given(self._options.post_parser):
+        # A response with no body is `None`, which has no envelope to unwrap.
+        if is_given(self._options.post_parser) and parsed is not None:
             parsed = self._options.post_parser(parsed)
 
         self._parsed_by_type[cache_key] = parsed

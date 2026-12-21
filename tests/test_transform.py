@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import io
 import pathlib
-from typing import Any, Dict, List, Union, TypeVar, Iterable, Optional, cast
+from typing import Any, Dict, List, Tuple, Union, TypeVar, Iterable, Optional, cast
 from datetime import date, datetime
 from typing_extensions import Required, Annotated, TypedDict
 
 import pytest
 
-from isaacus._types import Base64FileInput, omit, not_given
+from isaacus._types import FileTypes, Base64FileInput, omit, not_given
 from isaacus._utils import (
     PropertyInfo,
     transform as _transform,
@@ -80,6 +80,32 @@ class Bar3(TypedDict):
 async def test_list_of_typeddict(use_async: bool) -> None:
     result = await transform({"things": [{"my_field": "foo"}, {"my_field": "foo2"}]}, Foo3, use_async)
     assert result == {"things": [{"myField": "foo"}, {"myField": "foo2"}]}
+
+
+class TupleOfTypedDict(TypedDict):
+    pair: Tuple[str, Foo1]
+
+
+class FileParams(TypedDict):
+    file: FileTypes
+
+
+@parametrize
+@pytest.mark.asyncio
+async def test_tuple_of_typeddict(use_async: bool) -> None:
+    result = await transform({"pair": ("a", {"foo_bar": "b"})}, TupleOfTypedDict, use_async)
+    assert result == {"pair": ("a", {"fooBar": "b"})}
+
+    # A list given for a tuple type stays a list.
+    result = await transform({"pair": ["a", {"foo_bar": "b"}]}, TupleOfTypedDict, use_async)
+    assert result == {"pair": ["a", {"fooBar": "b"}]}
+
+
+@parametrize
+@pytest.mark.asyncio
+async def test_file_given_as_a_tuple_stays_a_tuple(use_async: bool) -> None:
+    result = await transform({"file": ("a.txt", b"A")}, FileParams, use_async)
+    assert result == {"file": ("a.txt", b"A")}
 
 
 class Foo4(TypedDict):
@@ -246,6 +272,22 @@ async def test_nested_list_iso6801_format(use_async: bool) -> None:
     }
 
 
+class InnerFormatDict(TypedDict, total=False):
+    items: List[Annotated[Union[str, datetime], PropertyInfo(format="iso8601")]]
+
+    variant: Union[int, Annotated[Union[str, date], PropertyInfo(format="iso8601")]]
+
+
+@parametrize
+@pytest.mark.asyncio
+async def test_iso8601_format_of_an_item_or_a_variant(use_async: bool) -> None:
+    dt = datetime.fromisoformat("2023-02-23T14:16:36.337692+00:00")
+    assert await transform(
+        {"items": [dt, "x"], "variant": date.fromisoformat("2023-02-23")}, InnerFormatDict, use_async
+    ) == {"items": ["2023-02-23T14:16:36.337692+00:00", "x"], "variant": "2023-02-23"}  # type: ignore[comparison-overlap]
+    assert await transform({"variant": 1}, InnerFormatDict, use_async) == {"variant": 1}
+
+
 @parametrize
 @pytest.mark.asyncio
 async def test_datetime_custom_format(use_async: bool) -> None:
@@ -324,9 +366,9 @@ class ModelNestedObjects(BaseModel):
 @parametrize
 @pytest.mark.asyncio
 async def test_pydantic_nested_objects(use_async: bool) -> None:
-    model = ModelNestedObjects.construct(nested={"foo": "stainless"})
+    model = ModelNestedObjects.construct(nested={"foo": "pristine-sdk"})
     assert isinstance(model.nested, MyModel)
-    assert cast(Any, await transform(model, Any, use_async)) == {"nested": {"foo": "stainless"}}
+    assert cast(Any, await transform(model, Any, use_async)) == {"nested": {"foo": "pristine-sdk"}}
 
 
 class ModelWithDefaultField(BaseModel):

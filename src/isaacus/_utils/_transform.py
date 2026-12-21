@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 import base64
 import pathlib
-from typing import Any, Mapping, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Mapping, TypeVar, cast
 from datetime import date, datetime
 from typing_extensions import Literal, get_args, override, get_type_hints as _get_type_hints
 
@@ -31,6 +31,10 @@ from ._typing import (
     strip_annotated_type,
 )
 
+if TYPE_CHECKING:
+    from pydantic import GetCoreSchemaHandler, ValidatorFunctionWrapHandler
+    from pydantic_core import CoreSchema
+
 _T = TypeVar("_T")
 
 
@@ -56,6 +60,8 @@ class PropertyInfo:
     format: PropertyFormat | None
     format_template: str | None
     discriminator: str | None
+    mapping: Mapping[str, str] | None
+    """The variant of a discriminated union each value of its discriminator names, by the name of its class."""
 
     def __init__(
         self,
@@ -64,15 +70,40 @@ class PropertyInfo:
         format: PropertyFormat | None = None,
         format_template: str | None = None,
         discriminator: str | None = None,
+        mapping: Mapping[str, str] | None = None,
     ) -> None:
         self.alias = alias
         self.format = format
         self.format_template = format_template
         self.discriminator = discriminator
+        self.mapping = mapping
 
     @override
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(alias='{self.alias}', format={self.format}, format_template='{self.format_template}', discriminator='{self.discriminator}')"
+        return f"{self.__class__.__name__}(alias='{self.alias}', format={self.format}, format_template='{self.format_template}', discriminator='{self.discriminator}', mapping={self.mapping})"
+
+    def __get_pydantic_core_schema__(self, source: Any, handler: GetCoreSchemaHandler) -> CoreSchema:
+        """Return the schema pydantic validates the annotated type with. Where this names a discriminator, a value whose discriminator names one variant of the union alone is validated as that variant, as the discriminator decides, and any other value as pydantic validates the union."""
+        schema = handler(source)
+        if self.discriminator is None:
+            return schema
+
+        from pydantic_core import core_schema
+
+        from .._models import validate_type, _build_discriminated_union_meta
+
+        def validate(value: object, validate_union: ValidatorFunctionWrapHandler) -> object:
+            # The variants' fields are read when a value is validated, once every class of the union is complete.
+            details = _build_discriminated_union_meta(union=source, meta_annotations=(self,))
+            if details is not None and is_mapping(value):
+                named = value.get(details.field_alias_from or details.field_name)
+                variant = details.mapping.get(named) if isinstance(named, str) and named not in details.shared else None
+                if variant is not None:
+                    return validate_type(type_=cast("type[object]", variant), value=value)
+
+            return validate_union(value)
+
+        return core_schema.no_info_wrap_validator_function(validate, schema)
 
 
 def maybe_transform(
@@ -183,6 +214,15 @@ def _transform_recursive(
         items_type = get_args(stripped_type)[1]
         return {key: _transform_recursive(value, annotation=items_type) for key, value in data.items()}
 
+    # `Tuple[A, B]` gives the type of each item in turn, and `Tuple[()]` none, which Python before 3.11 gives as `((),)`. A tuple stays a tuple, as a file given as `(name, content)` is one value, not a list of files.
+    if origin == tuple and isinstance(data, (list, tuple)):
+        item_types = () if get_args(stripped_type) == ((),) else get_args(stripped_type)
+        items = [
+            _transform_recursive(entry, annotation=item_types[index]) if index < len(item_types) else entry
+            for index, entry in enumerate(cast("list[object] | tuple[object, ...]", data))
+        ]
+        return tuple(items) if isinstance(data, tuple) else items
+
     if (
         # List[T]
         (is_list_type(stripped_type) and is_list(data))
@@ -206,6 +246,8 @@ def _transform_recursive(
                 return data
             return list(data)
 
+        # An item whose type is annotated, such as a date with its format, is transformed by its own annotation.
+        annotation = inner_type if is_annotated_type(inner_type) else annotation
         return [_transform_recursive(d, annotation=annotation, inner_type=inner_type) for d in data]
 
     if is_union_type(stripped_type):
@@ -214,7 +256,10 @@ def _transform_recursive(
         # TODO: there may be edge cases where the same normalized field name will transform to two different names
         # in different subtypes.
         for subtype in get_args(stripped_type):
-            data = _transform_recursive(data, annotation=annotation, inner_type=subtype)
+            # A variant whose type is annotated, such as a date with its format, is transformed by its own annotation.
+            data = _transform_recursive(
+                data, annotation=subtype if is_annotated_type(subtype) else annotation, inner_type=subtype
+            )
         return data
 
     if isinstance(data, pydantic.BaseModel):
@@ -349,6 +394,15 @@ async def _async_transform_recursive(
         items_type = get_args(stripped_type)[1]
         return {key: _transform_recursive(value, annotation=items_type) for key, value in data.items()}
 
+    # `Tuple[A, B]` gives the type of each item in turn, and `Tuple[()]` none, which Python before 3.11 gives as `((),)`. A tuple stays a tuple, as a file given as `(name, content)` is one value, not a list of files.
+    if origin == tuple and isinstance(data, (list, tuple)):
+        item_types = () if get_args(stripped_type) == ((),) else get_args(stripped_type)
+        items = [
+            await _async_transform_recursive(entry, annotation=item_types[index]) if index < len(item_types) else entry
+            for index, entry in enumerate(cast("list[object] | tuple[object, ...]", data))
+        ]
+        return tuple(items) if isinstance(data, tuple) else items
+
     if (
         # List[T]
         (is_list_type(stripped_type) and is_list(data))
@@ -372,6 +426,8 @@ async def _async_transform_recursive(
                 return data
             return list(data)
 
+        # An item whose type is annotated, such as a date with its format, is transformed by its own annotation.
+        annotation = inner_type if is_annotated_type(inner_type) else annotation
         return [await _async_transform_recursive(d, annotation=annotation, inner_type=inner_type) for d in data]
 
     if is_union_type(stripped_type):
@@ -380,7 +436,10 @@ async def _async_transform_recursive(
         # TODO: there may be edge cases where the same normalized field name will transform to two different names
         # in different subtypes.
         for subtype in get_args(stripped_type):
-            data = await _async_transform_recursive(data, annotation=annotation, inner_type=subtype)
+            # A variant whose type is annotated, such as a date with its format, is transformed by its own annotation.
+            data = await _async_transform_recursive(
+                data, annotation=subtype if is_annotated_type(subtype) else annotation, inner_type=subtype
+            )
         return data
 
     if isinstance(data, pydantic.BaseModel):

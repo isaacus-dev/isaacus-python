@@ -59,6 +59,9 @@ class Stream(Generic[_T]):
 
         try:
             for sse in iterator:
+                if not sse.data:
+                    continue
+
                 yield process_data(data=sse.json(), cast_to=cast_to, response=response)
         finally:
             # Ensure the response is closed even if the consumer doesn't read all data
@@ -125,6 +128,9 @@ class AsyncStream(Generic[_T]):
 
         try:
             async for sse in iterator:
+                if not sse.data:
+                    continue
+
                 yield process_data(data=sse.json(), cast_to=cast_to, response=response)
         finally:
             # Ensure the response is closed even if the consumer doesn't read all data
@@ -191,67 +197,87 @@ class ServerSentEvent:
         return f"ServerSentEvent(event={self.event}, data={self.data}, id={self.id}, retry={self.retry})"
 
 
+def _ends_event(data: bytearray, line: bytes) -> bool:
+    """Return whether a line, which follows `data`, is the blank line that ends an event. A `\\n` after a `\\r` that ended the chunk before is the rest of that `\\r\\n`."""
+    if data and not data.endswith((b"\n", b"\r")):
+        return False
+    return line in (b"\r\n", b"\r") or (line == b"\n" and not data.endswith(b"\r"))
+
+
 class SSEDecoder:
     _data: list[str]
     _event: str | None
     _retry: int | None
     _last_event_id: str | None
+    _started: bool
 
     def __init__(self) -> None:
         self._event = None
         self._data = []
         self._last_event_id = None
         self._retry = None
+        self._started = False
 
     def iter_bytes(self, iterator: Iterator[bytes]) -> Iterator[ServerSentEvent]:
         """Given an iterator that yields raw binary data, iterate over it & yield every event encountered"""
         for chunk in self._iter_chunks(iterator):
             # Split before decoding so splitlines() only uses \r and \n
             for raw_line in chunk.splitlines():
-                line = raw_line.decode("utf-8")
+                line = raw_line.decode("utf-8", errors="replace")
                 sse = self.decode(line)
                 if sse:
                     yield sse
 
     def _iter_chunks(self, iterator: Iterator[bytes]) -> Iterator[bytes]:
         """Given an iterator that yields raw binary data, iterate over it and yield individual SSE chunks"""
-        data = b""
+        # A bytearray grows in place, so that an event in many chunks is not copied again for each.
+        data = bytearray()
         for chunk in iterator:
             for line in chunk.splitlines(keepends=True):
-                data += line
-                if data.endswith((b"\r\r", b"\n\n", b"\r\n\r\n")):
-                    yield data
-                    data = b""
+                if _ends_event(data, line):
+                    data += line
+                    yield bytes(data)
+                    data.clear()
+                else:
+                    data += line
         if data:
-            yield data
+            yield bytes(data)
 
     async def aiter_bytes(self, iterator: AsyncIterator[bytes]) -> AsyncIterator[ServerSentEvent]:
         """Given an iterator that yields raw binary data, iterate over it & yield every event encountered"""
         async for chunk in self._aiter_chunks(iterator):
             # Split before decoding so splitlines() only uses \r and \n
             for raw_line in chunk.splitlines():
-                line = raw_line.decode("utf-8")
+                line = raw_line.decode("utf-8", errors="replace")
                 sse = self.decode(line)
                 if sse:
                     yield sse
 
     async def _aiter_chunks(self, iterator: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
         """Given an iterator that yields raw binary data, iterate over it and yield individual SSE chunks"""
-        data = b""
+        # A bytearray grows in place, so that an event in many chunks is not copied again for each.
+        data = bytearray()
         async for chunk in iterator:
             for line in chunk.splitlines(keepends=True):
-                data += line
-                if data.endswith((b"\r\r", b"\n\n", b"\r\n\r\n")):
-                    yield data
-                    data = b""
+                if _ends_event(data, line):
+                    data += line
+                    yield bytes(data)
+                    data.clear()
+                else:
+                    data += line
         if data:
-            yield data
+            yield bytes(data)
 
     def decode(self, line: str) -> ServerSentEvent | None:
         # See: https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation  # noqa: E501
 
+        # A byte order mark that starts the stream is not part of its first line.
+        if not self._started:
+            self._started = True
+            line = line.removeprefix("\ufeff")
+
         if not line:
-            if not self._event and not self._data and not self._last_event_id and self._retry is None:
+            if not self._event and not self._data and self._retry is None:
                 return None
 
             sse = ServerSentEvent(

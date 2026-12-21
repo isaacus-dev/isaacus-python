@@ -1,0 +1,29 @@
+# This workflow opens and updates the release pull request from the commits on the release branch, and creates the release once that pull request is merged.
+#
+# It needs the secret `SDK_WRITE_TOKEN`, a token that can write to this repository's contents and pull requests. GitHub starts no workflow for what its own token does, so with that token neither the checks of the pull request nor the publish workflow would run.
+name: Release
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    if: github.repository == 'isaacus-dev/isaacus-python'
+
+    steps:
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        id: release
+        with:
+          token: ${{ secrets.SDK_WRITE_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          target-branch: main
+

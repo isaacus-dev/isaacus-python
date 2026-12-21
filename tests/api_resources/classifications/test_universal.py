@@ -1,4 +1,4 @@
-# File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
+# File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ class TestUniversal:
         )
 
         assert response.is_closed is True
-        assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+        assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
         universal = response.parse()
         assert_matches_type(UniversalClassificationResponse, universal, path=["response"])
 
@@ -67,7 +67,7 @@ class TestUniversal:
             texts=["I agree not to tell anyone about the document."],
         ) as response:
             assert not response.is_closed
-            assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+            assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
 
             universal = response.parse()
             assert_matches_type(UniversalClassificationResponse, universal, path=["response"])
@@ -117,7 +117,7 @@ class TestAsyncUniversal:
         )
 
         assert response.is_closed is True
-        assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+        assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
         universal = await response.parse()
         assert_matches_type(UniversalClassificationResponse, universal, path=["response"])
 
@@ -130,7 +130,7 @@ class TestAsyncUniversal:
             texts=["I agree not to tell anyone about the document."],
         ) as response:
             assert not response.is_closed
-            assert response.http_request.headers.get("X-Stainless-Lang") == "python"
+            assert response.http_request.headers.get("X-Isaacus-Lang") == "python"
 
             universal = await response.parse()
             assert_matches_type(UniversalClassificationResponse, universal, path=["response"])
