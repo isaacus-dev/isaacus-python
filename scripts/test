@@ -5,6 +5,22 @@ set -e
 cd "$(dirname "$0")/.."
 
 
+# The API tests run against a mock server made from the OpenAPI spec, unless TEST_API_BASE_URL names a server already running.
+if [ -z "$TEST_API_BASE_URL" ]; then
+  # The mock server runs under npm, which starts it as a child, so stopping it stops every process beneath npm. It is stopped too where it starts too slowly for the script.
+  kill_tree() {
+    local child
+    for child in $(pgrep -P "$1"); do
+      kill_tree "$child"
+    done
+    kill "$1" 2>/dev/null || true
+  }
+
+  trap 'if [ -f .prism.pid ]; then kill_tree "$(cat .prism.pid)"; rm -f .prism.pid; fi' EXIT
+  ./scripts/mock --daemon
+fi
+
+
 
 export DEFER_PYDANTIC_BUILD=false
 

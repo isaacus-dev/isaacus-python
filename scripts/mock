@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+
+set -e
+
+cd "$(dirname "$0")/.."
+
+# Starts a mock server for the API tests at http://127.0.0.1:4010 from the OpenAPI spec, which is `openapi.yaml` unless the first argument names another file or URL.
+if [[ -n "$1" && "$1" != '--'* ]]; then
+  SPEC="$1"
+  shift
+else
+  SPEC="openapi.yaml"
+fi
+
+echo "==> Starting mock server with spec ${SPEC}"
+
+if [ "$1" == "--daemon" ]; then
+  npm exec --package=@stoplight/prism-cli@~5.15 -- prism mock "$SPEC" &> .prism.log &
+  echo $! > .prism.pid
+
+  echo -n "Waiting for server"
+  for _ in $(seq 1 300); do
+    if grep -q "✖ fatal" ".prism.log"; then
+      cat .prism.log
+      exit 1
+    fi
+
+    if grep -q "Prism is listening" ".prism.log"; then
+      echo
+      exit 0
+    fi
+
+    echo -n "."
+    sleep 0.1
+  done
+
+  echo
+  cat .prism.log
+  exit 1
+else
+  npm exec --package=@stoplight/prism-cli@~5.15 -- prism mock "$SPEC"
+fi
